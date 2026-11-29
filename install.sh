@@ -134,6 +134,13 @@ detect_platform() {
     Linux)
       if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
         OS="wsl"
+        # A sanitised PATH (appendWindowsPath=false, or a sandboxed shell) hides cmd.exe and
+        # powershell.exe, so Windows fonts look missing and cannot be installed. Append the
+        # fixed system dirs (last, so nothing on the Linux side is shadowed).
+        local d
+        for d in /mnt/c/Windows/System32 /mnt/c/Windows/System32/WindowsPowerShell/v1.0; do
+          [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+        done
       else
         OS="linux"
       fi
