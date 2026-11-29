@@ -68,6 +68,7 @@ Options:
 Examples:
   chrome-debug                           # default debug session on port 9222 (.chrome-debug-9222)
   chrome-debug kalpchitra                # launches/attaches .chrome-debug-kalpchitracreations (auto-port >= 9222)
+  chrome-debug personal                  # same profile (alias of kalpchitra)
   chrome-debug dsn                       # launches/attaches .chrome-debug-maacdsn
   chrome-debug kalpchitra https://ads.google.com
   chrome-debug --status
@@ -81,6 +82,8 @@ in to Chrome, label it by hand:  echo you@gmail.com > "<profile-dir>/.account"
 Environment:
   CHROME_DEBUG_CHROME     Browser binary to use instead of the detected one (e.g. Linux
                           Chromium under WSL, or Chrome for Testing)
+  CHROME_DEBUG_DEFAULT_PROFILE  Profile used when none is given and no --port is set (the
+                          cdebug alias sets it to kalpchitra; plain chrome-debug leaves it unset)
   CHROME_DEBUG_LOCK_WAIT  Seconds to wait for another launch to finish (default: 40)
 EOF
   exit 0
@@ -111,7 +114,7 @@ normalize_profile() {
     p="${p%%@*}"
   fi
   case "$p" in
-    kalpchitra|kalpachitra|kalpachitracreations|kalpchitracreations)
+    kalpchitra|kalpachitra|kalpachitracreations|kalpchitracreations|personal)
       p="kalpchitracreations"
       ;;
     dsn|dilsukhnagar|dilsukhanagar|maacdilsukhnagar|maacdilsukhanagar|maacdsn)
@@ -234,6 +237,14 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# Default profile (used by the cdebug alias): applies only when no profile and no
+# explicit port were given, and never to --list.
+if [ -z "$PROFILE_ARG" ] && [ "$CUSTOM_PROFILE" -eq 0 ] && [ "$PORT_SPECIFIED" -eq 0 ] \
+   && [ "$ACTION" != "list" ] && [ -n "${CHROME_DEBUG_DEFAULT_PROFILE:-}" ]; then
+  PROFILE_ARG="$CHROME_DEBUG_DEFAULT_PROFILE"
+  CUSTOM_PROFILE=1
+fi
 
 # Validate port before shell arithmetic so oversized inputs never overflow 64-bit bash ints.
 case "$PORT" in

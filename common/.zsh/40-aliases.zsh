@@ -24,6 +24,6 @@ if ! command -v agy >/dev/null 2>&1 && command -v antigravity >/dev/null 2>&1; t
 fi
 
 # Chrome remote debugging sessions
-alias cdebug='chrome-debug'
+alias cdebug='CHROME_DEBUG_DEFAULT_PROFILE=kalpchitra chrome-debug'
 alias cdebug-kalpchitra='chrome-debug kalpchitra'
 alias cdebug-dsn='chrome-debug dsn'
