@@ -17,3 +17,4 @@ __pycache__/
 
 # Ignore scratch files
 scratch/
+/scratch/

@@ -154,6 +154,71 @@ check "launch names the foreign listener" has "from another process"
 check "failed launch cleans up its own browser" gone "--user-data-dir=$T/profC"
 kill $(pids_for "$T/bin/decoy") 2>/dev/null
 
+# --- Attach brings the window forward -------------------------------------------
+echo "attach with no URL"
+new_port; PW=$PORT_OUT
+run_cd -- -d "$T/profW" -p "$PW"
+for verb in "" open --open; do
+  : > "$T/profW/fake-requests.log"
+  run_cd -- -d "$T/profW" ${verb:+"$verb"}
+  check "attach ${verb:-with no argument} succeeds" [ "$RC" -eq 0 ]
+  check "attach ${verb:-with no argument} activates the tab" log_has "$T/profW/fake-requests.log" "GET /json/activate/1"
+  check "attach ${verb:-with no argument} opens no new tab" bash -c '! grep -q "^NEW " "$1"' _ "$T/profW/fake-requests.log"
+  check "attach ${verb:-with no argument} says so" has "Brought its window forward."
+done
+: > "$T/profW/fake-requests.log"
+run_cd -- -d "$T/profW" https://example.com
+check "attach with a URL opens it" log_has "$T/profW/fake-requests.log" "NEW https://example.com"
+check "attach with a URL does not also activate" bash -c '! grep -q "/json/activate" "$1"' _ "$T/profW/fake-requests.log"
+run_cd -- --stop -d "$T/profW"
+new_port; PN=$PORT_OUT
+run_cd FAKE_NO_PAGES=1 -- -d "$T/profN" -p "$PN"
+: > "$T/profN/fake-requests.log"
+run_cd -- -d "$T/profN"
+check "attach to a browser with no window opens one" log_has "$T/profN/fake-requests.log" "NEW about:blank"
+run_cd -- --stop -d "$T/profN"
+for pages in "" 1; do
+  new_port; PF=$PORT_OUT
+  run_cd FAKE_FAIL_ACTIVATE=1 FAKE_NO_PAGES="$pages" -- -d "$T/profF$pages" -p "$PF"
+  run_cd -- -d "$T/profF$pages" --open
+  what="${pages:+opening a window}"; what="${what:-activation}"
+  check "attach fails when $what fails" [ "$RC" -ne 0 ]
+  check "attach says when $what fails" has "Could not bring its window forward"
+  run_cd -- --stop -d "$T/profF$pages"
+done
+
+# Tab title containing '}' without jq (python3 fallback, and pure-awk fallback without python3).
+python3 - "$TPATH" "$T/nojq-bin" "$T/nojq-nopy-bin" <<'PY'
+import os, sys
+tpath, d_nojq, d_nopy = sys.argv[1:4]
+os.makedirs(d_nojq, exist_ok=True)
+os.makedirs(d_nopy, exist_ok=True)
+for d in tpath.split(":"):
+    if not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        src = os.path.join(d, name)
+        if not (os.path.isfile(src) and os.access(src, os.X_OK)):
+            continue
+        if name != "jq" and not os.path.exists(os.path.join(d_nojq, name)):
+            os.symlink(src, os.path.join(d_nojq, name))
+        if name not in ("jq", "python3") and not os.path.exists(os.path.join(d_nopy, name)):
+            os.symlink(src, os.path.join(d_nopy, name))
+PY
+new_port; PJ=$PORT_OUT
+run_cd FAKE_TAB_TITLE="Notes on } in bash" -- -d "$T/profJ" -p "$PJ"
+for mode in nojq nojq-nopy; do
+  : > "$T/profJ/fake-requests.log"
+  p_override="$T/${mode}-bin"
+  label="without jq (python3)"
+  [ "$mode" = "nojq-nopy" ] && label="without jq or python3 (awk)"
+  run_cd PATH="$p_override" -- -d "$T/profJ"
+  check "attach with '}' in title succeeds $label" [ "$RC" -eq 0 ]
+  check "attach with '}' in title activates tab $label" log_has "$T/profJ/fake-requests.log" "GET /json/activate/1"
+  check "attach with '}' in title opens no blank tab $label" bash -c '! grep -q "^NEW " "$1"' _ "$T/profJ/fake-requests.log"
+done
+run_cd -- --stop -d "$T/profJ"
+
 # --- Stop selection -------------------------------------------------------------
 echo "stop selection"
 new_port; PS=$PORT_OUT
@@ -180,7 +245,7 @@ echo "listing"
 new_port; PG=$PORT_OUT
 start_fake nobind "$PG" "$H/.chrome-debug-gamma"
 new_port; PL=$PORT_OUT
-run_cd -- alpha -p "$PL"
+run_cd -- --new alpha -p "$PL"
 mkdir -p "$H/.chrome-debug-acct/Default"
 printf '%s\n' '{"profile":{"info_cache":{"Default":{"user_name":"","gaia_name":"Display Name"}}}}' > "$H/.chrome-debug-acct/Local State"
 printf '%s\n' '{"account_info":[{"email":"real@example.com"}]}' > "$H/.chrome-debug-acct/Default/Preferences"
@@ -261,6 +326,31 @@ check "concurrent launches both succeed" [ "$R1" -eq 0 -a "$R2" -eq 0 ]
 check "concurrent launches pick distinct ports" [ -n "$P1" -a -n "$P2" -a "$P1" != "$P2" ]
 run_cd -- --stop -d "$T/profH1"
 run_cd -- --stop -d "$T/profH2"
+
+# --- Status and stop never touch an active default on typos or verb names ------
+echo "status and stop with active default"
+mkdir -p "$H/.chrome-debug-stop" "$H/.chrome-debug-status" "$H/.chrome-debug-work.prod"
+new_port; PP=$PORT_OUT
+run_cd -- --new personal -p "$PP"
+check "active default personal launches" [ "$RC" -eq 0 ]
+
+for cmd in "--stop work.prdo" "--status work.prdo" "--stop personl" "--status personl" "--stop personal extra" "--status personal extra" "--status --stop" "--stop --status"; do
+  # shellcheck disable=SC2086
+  run_cd CHROME_DEBUG_DEFAULT_PROFILE=personal -- $cmd
+  check "'$cmd' fails" [ "$RC" -ne 0 ]
+  check "'$cmd' leaves active default personal alive" alive "--user-data-dir=$H/.chrome-debug-personal"
+done
+run_cd CHROME_DEBUG_DEFAULT_PROFILE=personal -- --stop stop
+check "'--stop stop' selects stop folder and exits 0" [ "$RC" -eq 0 ]
+check "'--stop stop' leaves active default personal alive" alive "--user-data-dir=$H/.chrome-debug-personal"
+run_cd CHROME_DEBUG_DEFAULT_PROFILE=personal -- --status stop
+check "'--status stop' checks stop (inactive) and leaves personal untouched" [ "$RC" -eq 1 ]
+check "'--status stop' names stop folder" has "($H/.chrome-debug-stop)"
+check "'--status stop' never reports personal" lacks "($H/.chrome-debug-personal)"
+check "'--status stop' leaves active default personal alive" alive "--user-data-dir=$H/.chrome-debug-personal"
+run_cd -- --stop personal
+check "explicit stop of default personal succeeds" [ "$RC" -eq 0 ]
+check "explicit stop removed personal" gone "--user-data-dir=$H/.chrome-debug-personal"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

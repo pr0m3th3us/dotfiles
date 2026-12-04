@@ -11,6 +11,9 @@ FAKE_MODE (environment):
   decoy   start a different executable (FAKE_DECOY_BIN) that listens on the port, then
           behave like nobind: an endpoint that answers but is not this browser's
 FAKE_DELAY  seconds to wait before listening (normal mode)
+FAKE_NO_PAGES  if set, /json/list is empty (a browser whose windows are all closed)
+FAKE_FAIL_ACTIVATE  if set, /json/activate and /json/new answer 500
+FAKE_TAB_TITLE  override title in /json/list (default: "fake tab <user-data-dir>")
 
 Every request is appended to <user-data-dir>/fake-requests.log, with /json/new targets
 decoded, so a test can see which endpoint received which tab.
@@ -58,14 +61,21 @@ class Handler(BaseHTTPRequestHandler):
                 log.write("NEW " + unquote(path.split("?", 1)[1]) + "\n")
             else:
                 log.write(self.command + " " + path + "\n")
-        if path.startswith("/json/version"):
+        if os.environ.get("FAKE_FAIL_ACTIVATE") and path.startswith(("/json/activate/", "/json/new")):
+            self.send_response(500)
+            self.end_headers()
+        elif path.startswith("/json/version"):
             self._json({
                 "Browser": "Decoy/1.0" if is_decoy else "FakeChrome/1.0",
                 "webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/browser/fake" % port,
             })
         elif path.startswith("/json/list"):
             owner = "decoy" if is_decoy else user_data_dir
-            self._json([{"type": "page", "id": "1", "url": "about:blank", "title": "fake tab " + owner}])
+            title = os.environ.get("FAKE_TAB_TITLE", "fake tab " + owner)
+            pages = [{"type": "page", "id": "1", "url": "about:blank", "title": title}]
+            self._json([] if os.environ.get("FAKE_NO_PAGES") else pages)
+        elif path.startswith("/json/activate/"):
+            self._json("Target activated")
         elif path.startswith("/json/new"):
             self._json({"type": "page", "id": "2"})
         else:

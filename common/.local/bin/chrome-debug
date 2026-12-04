@@ -20,6 +20,7 @@ PROFILE_ARG=""
 PROFILE_NAME=""
 USER_DATA_DIR=""
 CUSTOM_PROFILE=0
+NEW_PROFILE=0
 HEADLESS=0
 ACTION="launch"
 TARGET_URLS=()
@@ -42,14 +43,17 @@ local_host_name() {
 
 usage() {
   cat <<EOF
-Usage: chrome-debug [options] [profile] [url ...]
+Usage: chrome-debug [open] [options] [profile] [url ...]
 
 Launch Google Chrome with remote debugging enabled (or attach to an existing
 session). Automatically assigns the next available port starting from 9222
-when running multiple distinct profiles.
+when running multiple distinct profiles. Attaching with no URL brings the
+running browser's window forward. A profile name with no folder yet is refused
+unless --new is given.
 
 Arguments:
-  [profile]               Profile name (e.g. kalpchitra, dsn, work).
+  [profile]               Profile name (e.g. kalpchitra, dsn, work). A folder with
+                          exactly that name wins over any alias.
                           Maps to ~/.chrome-debug-<profile> on macOS/Linux, or
                           %USERPROFILE%\.chrome-debug-<profile> for Windows Chrome
                           on WSL (existing ~/.chrome-debug-<profile> is reused).
@@ -58,6 +62,9 @@ Arguments:
 Options:
   -p, --port <port>       Explicit remote debugging port (default: auto, next free >= 9222)
   -d, --profile <name|dir> Profile name or custom user data directory
+  --new                   Allow creating a profile for a name that has no folder yet
+  --open, open            Launch or attach (the default action). A profile folder named
+                          'open' is still selected by 'open' on its own.
   --headless              Run Chrome in headless mode
   --status [profile]      Check active debug session(s)
   --stop [profile]        Stop the debug session on this port or profile
@@ -68,7 +75,8 @@ Options:
 Examples:
   chrome-debug                           # default debug session on port 9222 (.chrome-debug-9222)
   chrome-debug kalpchitra                # launches/attaches .chrome-debug-kalpchitracreations (auto-port >= 9222)
-  chrome-debug personal                  # same profile (alias of kalpchitra)
+  chrome-debug personal                  # launches/attaches .chrome-debug-personal
+  chrome-debug --new work                # creates .chrome-debug-work
   chrome-debug dsn                       # launches/attaches .chrome-debug-maacdsn
   chrome-debug kalpchitra https://ads.google.com
   chrome-debug --status
@@ -83,7 +91,8 @@ Environment:
   CHROME_DEBUG_CHROME     Browser binary to use instead of the detected one (e.g. Linux
                           Chromium under WSL, or Chrome for Testing)
   CHROME_DEBUG_DEFAULT_PROFILE  Profile used when none is given and no --port is set (the
-                          cdebug alias sets it to kalpchitra; plain chrome-debug leaves it unset)
+                          cdebug alias sets it to CDEBUG_DEFAULT_PROFILE if set, else
+                          kalpchitra; plain chrome-debug leaves it unset)
   CHROME_DEBUG_LOCK_WAIT  Seconds to wait for another launch to finish (default: 40)
 EOF
   exit 0
@@ -105,16 +114,32 @@ is_url() {
   esac
 }
 
-# Canonical profile names and shortcuts
+# True if a profile folder with exactly this name exists (either root on WSL).
+profile_folder_exists() {
+  case "$1" in */*) return 1 ;; esac
+  [ -d "$HOME/.chrome-debug-$1" ] && return 0
+  [ -n "${WIN_USERPROFILE_WSL:-}" ] && [ -d "$WIN_USERPROFILE_WSL/.chrome-debug-$1" ]
+}
+
+# Canonical profile names and shortcuts. An existing folder of the typed name wins, so
+# every name --list shows opens that folder. Callers resolve_win_userprofile first.
 normalize_profile() {
   local p="$1"
   [ -z "$p" ] && return 0
+  if profile_folder_exists "$p"; then
+    printf '%s' "$p"
+    return 0
+  fi
   # Strip email domain if passed as an email address (e.g. user@gmail.com -> user)
   if [[ "$p" == *"@"* ]]; then
     p="${p%%@*}"
+    if profile_folder_exists "$p"; then
+      printf '%s' "$p"
+      return 0
+    fi
   fi
   case "$p" in
-    kalpchitra|kalpachitra|kalpachitracreations|kalpchitracreations|personal)
+    kalpchitra|kalpachitra|kalpachitracreations|kalpchitracreations)
       p="kalpchitracreations"
       ;;
     dsn|dilsukhnagar|dilsukhanagar|maacdilsukhnagar|maacdilsukhanagar|maacdsn)
@@ -184,6 +209,24 @@ canonical_path() {
 }
 
 # --- Parse arguments ----------------------------------------------------------
+# Bare words are only collected here. Which one is the profile depends on the action
+# and which folders exist, so that is decided below once the lookup functions exist.
+OPERANDS=()
+DASH_URLS=()
+OPEN_WORD=0
+ACTION_EXPLICIT=""
+PROFILE_FLAG_SET=0
+
+set_action() {
+  local new_action="$1" label="$2"
+  if [ -n "$ACTION_EXPLICIT" ]; then
+    echo "Error: conflicting actions: '${ACTION_EXPLICIT}' and '${label}'" >&2
+    exit 1
+  fi
+  ACTION="$new_action"
+  ACTION_EXPLICIT="$label"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     -p|--port)
@@ -196,22 +239,64 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "Error: --profile requires a name or directory path" >&2; exit 1; }
       PROFILE_ARG="$2"
       CUSTOM_PROFILE=1
+      PROFILE_FLAG_SET=1
       shift 2
+      ;;
+    --new)
+      NEW_PROFILE=1
+      shift
+      ;;
+    --open)
+      set_action "launch" "$1"
+      shift
+      ;;
+    open)
+      # The same as a verb, but it may also name a profile (decided below).
+      if [ -z "$ACTION_EXPLICIT" ] && [ "$OPEN_WORD" -eq 0 ]; then
+        OPEN_WORD=1
+      else
+        OPERANDS+=("$1")
+      fi
+      shift
       ;;
     --headless)
       HEADLESS=1
       shift
       ;;
-    --status|status)
-      ACTION="status"
+    --status)
+      set_action "status" "$1"
       shift
       ;;
-    --stop|stop|--kill|kill)
-      ACTION="stop"
+    status)
+      if [ -z "$ACTION_EXPLICIT" ]; then
+        set_action "status" "$1"
+      else
+        OPERANDS+=("$1")
+      fi
       shift
       ;;
-    --list|list|--ls|ls)
-      ACTION="list"
+    --stop|--kill)
+      set_action "stop" "$1"
+      shift
+      ;;
+    stop|kill)
+      if [ -z "$ACTION_EXPLICIT" ]; then
+        set_action "stop" "$1"
+      else
+        OPERANDS+=("$1")
+      fi
+      shift
+      ;;
+    --list|--ls)
+      set_action "list" "$1"
+      shift
+      ;;
+    list|ls)
+      if [ -z "$ACTION_EXPLICIT" ]; then
+        set_action "list" "$1"
+      else
+        OPERANDS+=("$1")
+      fi
       shift
       ;;
     -h|--help)
@@ -219,7 +304,7 @@ while [ $# -gt 0 ]; do
       ;;
     --)
       shift
-      TARGET_URLS+=("$@")
+      DASH_URLS+=("$@")
       break
       ;;
     -*)
@@ -227,24 +312,11 @@ while [ $# -gt 0 ]; do
       exit 1
       ;;
     *)
-      if [ -z "$PROFILE_ARG" ] && [ "$CUSTOM_PROFILE" -eq 0 ] && ! is_url "$1"; then
-        PROFILE_ARG="$1"
-        CUSTOM_PROFILE=1
-      else
-        TARGET_URLS+=("$1")
-      fi
+      OPERANDS+=("$1")
       shift
       ;;
   esac
 done
-
-# Default profile (used by the cdebug alias): applies only when no profile and no
-# explicit port were given, and never to --list.
-if [ -z "$PROFILE_ARG" ] && [ "$CUSTOM_PROFILE" -eq 0 ] && [ "$PORT_SPECIFIED" -eq 0 ] \
-   && [ "$ACTION" != "list" ] && [ -n "${CHROME_DEBUG_DEFAULT_PROFILE:-}" ]; then
-  PROFILE_ARG="$CHROME_DEBUG_DEFAULT_PROFILE"
-  CUSTOM_PROFILE=1
-fi
 
 # Validate port before shell arithmetic so oversized inputs never overflow 64-bit bash ints.
 case "$PORT" in
@@ -356,15 +428,89 @@ launch_host() {
   fi
 }
 
+# --- Pick the profile among the bare words ------------------------------------
+# An existing folder wins over the URL guess (work.prod) and over `open` as a verb.
+# Status and stop never guess URLs: they accept at most one literal profile operand.
+resolve_win_userprofile
+if [ "$ACTION" != "launch" ]; then
+  if [ "$OPEN_WORD" -eq 1 ]; then
+    OPERANDS=("open" ${OPERANDS[@]+"${OPERANDS[@]}"})
+    OPEN_WORD=0
+  fi
+  if [ "$NEW_PROFILE" -eq 1 ]; then
+    echo "Error: --new cannot be used with --${ACTION}" >&2
+    exit 1
+  fi
+  if [ "$ACTION" = "list" ]; then
+    if [ "$PROFILE_FLAG_SET" -eq 1 ] || [ "$PORT_SPECIFIED" -eq 1 ] || [ ${#OPERANDS[@]} -gt 0 ] || [ ${#DASH_URLS[@]} -gt 0 ]; then
+      echo "Error: --list does not take a profile, port, or URL arguments" >&2
+      exit 1
+    fi
+  else
+    if [ ${#DASH_URLS[@]} -gt 0 ]; then
+      echo "Error: --${ACTION} does not accept URL arguments (${DASH_URLS[*]})" >&2
+      exit 1
+    fi
+    if [ "$PROFILE_FLAG_SET" -eq 1 ]; then
+      if [ ${#OPERANDS[@]} -gt 0 ]; then
+        echo "Error: unexpected argument(s) for --${ACTION}: ${OPERANDS[*]}" >&2
+        exit 1
+      fi
+    elif [ ${#OPERANDS[@]} -gt 1 ]; then
+      echo "Error: --${ACTION} takes at most one profile (got: ${OPERANDS[*]})" >&2
+      exit 1
+    elif [ ${#OPERANDS[@]} -eq 1 ]; then
+      PROFILE_ARG="${OPERANDS[0]}"
+      CUSTOM_PROFILE=1
+    fi
+  fi
+else
+  for op in ${OPERANDS[@]+"${OPERANDS[@]}"}; do
+    if [ "$CUSTOM_PROFILE" -eq 0 ] && { profile_folder_exists "$op" || ! is_url "$op"; }; then
+      PROFILE_ARG="$op"
+      CUSTOM_PROFILE=1
+    else
+      TARGET_URLS+=("$op")
+    fi
+  done
+  TARGET_URLS+=(${DASH_URLS[@]+"${DASH_URLS[@]}"})
+
+  # `open` with no other name is the profile of that name when --new needs
+  # an operand, or when its folder exists. Otherwise it stays a verb.
+  if [ "$OPEN_WORD" -eq 1 ] && [ "$CUSTOM_PROFILE" -eq 0 ]; then
+    if [ "$NEW_PROFILE" -eq 1 ] || profile_folder_exists open; then
+      PROFILE_ARG="open"
+      CUSTOM_PROFILE=1
+    fi
+  fi
+
+  if [ "$NEW_PROFILE" -eq 1 ] && [ "$CUSTOM_PROFILE" -eq 0 ] && [ ${#TARGET_URLS[@]} -gt 0 ]; then
+    echo "Error: --new needs a profile name. A word with a dot is read as a URL;" >&2
+    echo "  to use it as a name: chrome-debug --new -d <name>" >&2
+    exit 1
+  fi
+fi
+
+# Default profile (used by the cdebug alias): applies only when no profile and no
+# explicit port were given, and never to --list.
+if [ -z "$PROFILE_ARG" ] && [ "$CUSTOM_PROFILE" -eq 0 ] && [ "$PORT_SPECIFIED" -eq 0 ] \
+   && [ "$ACTION" != "list" ] && [ -n "${CHROME_DEBUG_DEFAULT_PROFILE:-}" ]; then
+  PROFILE_ARG="$CHROME_DEBUG_DEFAULT_PROFILE"
+  CUSTOM_PROFILE=1
+fi
+
 # Resolve profile directory if specified
+PROFILE_IS_PATH=0
 if [ -n "$PROFILE_ARG" ]; then
-  PROFILE_NAME="$(normalize_profile "$PROFILE_ARG")"
   if [[ "$PROFILE_ARG" == /* ]] || [[ "$PROFILE_ARG" == ~* ]] || [[ "$PROFILE_ARG" == ./* ]] || [[ "$PROFILE_ARG" == ..* ]] || [[ "$PROFILE_ARG" == */* ]]; then
-    USER_DATA_DIR="$(canonical_path "$PROFILE_ARG")"
+    PROFILE_IS_PATH=1
   elif is_wsl && [[ "$PROFILE_ARG" == *:* || "$PROFILE_ARG" == \\\\* ]]; then
+    PROFILE_IS_PATH=1
+  fi
+  PROFILE_NAME="$(normalize_profile "$PROFILE_ARG")"
+  if [ "$PROFILE_IS_PATH" -eq 1 ]; then
     USER_DATA_DIR="$(canonical_path "$PROFILE_ARG")"
   else
-    resolve_win_userprofile
     home_prof="$(canonical_path "$HOME/.chrome-debug-${PROFILE_NAME}")"
     win_prof=""
     if [ -n "$WIN_USERPROFILE_WSL" ]; then
@@ -403,12 +549,31 @@ cdp_direct() {
 cdp_win() {
   local method="$1" path="$2" p="${3:-$PORT}"
   command -v powershell.exe >/dev/null 2>&1 || return 7
+  [[ "$p" =~ ^[0-9]+$ ]] || return 2
+  [[ "$method" =~ ^[A-Z]+$ ]] || return 2
+  case "$path" in
+    /*) ;;
+    *) return 2 ;;
+  esac
+  case "$path" in
+    *[[:cntrl:]]*) return 2 ;;
+  esac
   local ps_out ps_rc=0
-  ps_out="$(powershell.exe -NoProfile -Command "
-    if (-not (Get-NetTCPConnection -LocalPort ${p} -State Listen -ErrorAction SilentlyContinue)) { exit 7 }
-    try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Method $method -Uri 'http://127.0.0.1:${p}${path}').Content }
-    catch { exit 2 }
-  " 2>/dev/null | tr -d '\r')" || ps_rc=$?
+  local uri="http://127.0.0.1:${p}${path}"
+  local wslenv_val="CDP_URI"
+  if [ -n "${WSLENV:-}" ]; then
+    case ":${WSLENV}:" in
+      *:CDP_URI:*) wslenv_val="$WSLENV" ;;
+      *) wslenv_val="CDP_URI:${WSLENV}" ;;
+    esac
+  fi
+  ps_out="$(
+    CDP_URI="$uri" WSLENV="$wslenv_val" powershell.exe -NoProfile -Command "
+      if (-not (Get-NetTCPConnection -LocalPort ${p} -State Listen -ErrorAction SilentlyContinue)) { exit 7 }
+      try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Method $method -Uri \$env:CDP_URI).Content }
+      catch { exit 2 }
+    " </dev/null 2>/dev/null | tr -d '\r'
+  )" || ps_rc=$?
   if [ "$ps_rc" -eq 0 ] && [ -n "$ps_out" ]; then
     printf '%s\n' "$ps_out"
     return 0
@@ -1152,6 +1317,36 @@ print_session_status() {
   return 0
 }
 
+# --- New profiles only on request ---------------------------------------------
+# A name creates a profile only with --new: a mistyped or re-aliased name must not
+# create, inspect or stop a profile whose folder does not exist. Explicit paths are taken as given.
+if [ "$ACTION" != "list" ] && [ -n "$PROFILE_ARG" ] && [ "$PROFILE_IS_PATH" -eq 0 ] \
+   && [ "$NEW_PROFILE" -eq 0 ] && [ ! -d "$USER_DATA_DIR" ]; then
+  asked=""
+  [ "$PROFILE_NAME" != "$PROFILE_ARG" ] && asked=" (asked for '${PROFILE_ARG}')"
+  names="$(
+    while IFS= read -r root; do
+      for d in "$root"/.chrome-debug-*; do
+        # An unmatched glob must not fail the pipeline (errexit, pipefail).
+        [ -d "$d" ] || continue
+        printf '%s\n' "${d##*/.chrome-debug-}"
+      done
+    done < <(profile_roots) | sort -u | paste -sd, - | sed 's/,/, /g'
+  )"
+  if [ "$PROFILE_FLAG_SET" -eq 1 ] || is_url "$PROFILE_ARG" || [[ "$PROFILE_ARG" == -* ]] || [[ "$PROFILE_ARG" == *[^A-Za-z0-9_@.,+-]* ]]; then
+    sq="'"
+    sq_rep="'\''"
+    quoted_arg="'${PROFILE_ARG//$sq/$sq_rep}'"
+    create_hint="chrome-debug --new -d ${quoted_arg}"
+  else
+    create_hint="chrome-debug --new ${PROFILE_ARG}"
+  fi
+  echo "Error: no profile named '${PROFILE_NAME}'${asked}: ${USER_DATA_DIR} does not exist." >&2
+  echo "  Existing profiles: ${names:-none}" >&2
+  echo "  To create it: ${create_hint}" >&2
+  exit 1
+fi
+
 # --- Status Action ------------------------------------------------------------
 if [ "$ACTION" = "status" ]; then
   if [ "$CUSTOM_PROFILE" -eq 1 ]; then
@@ -1504,6 +1699,112 @@ open_tab() {
   fi
 }
 
+# Extract the first page tab ID from /json/list output.
+# Prints "ID:<id>" when a page exists or "NONE" when the array has zero pages;
+# exits non-zero if the response could not be parsed as a JSON array.
+first_page_tab_id() {
+  local tabs="$1"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "$tabs" | jq -r '
+      if type != "array" then error("expected JSON array")
+      else
+        ([.[] | select(type == "object" and .type == "page")] |
+          if length == 0 then "NONE"
+          else "ID:" + ((.[0].id // "") | tostring)
+          end)
+      end
+    ' 2>/dev/null
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$tabs" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit(1)
+for item in data:
+    if isinstance(item, dict) and item.get("type") == "page":
+        val = item.get("id")
+        print("ID:" + (str(val) if val is not None else ""))
+        sys.exit(0)
+print("NONE")
+' 2>/dev/null
+    return $?
+  fi
+  # Pure-awk fallback when neither jq nor python3 is installed: track string literals
+  # and brace depth so "}" inside titles/URLs never splits an object prematurely.
+  printf '%s' "$tabs" | awk '
+    { buf = (NR == 1 ? $0 : buf "\n" $0) }
+    END {
+      n = length(buf)
+      i = 1
+      while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++
+      if (i > n || substr(buf, i, 1) != "[") exit 1
+      i++
+      in_str = 0; esc = 0; depth = 0; obj = ""; closed_arr = 0
+      for (; i <= n; i++) {
+        c = substr(buf, i, 1)
+        if (in_str) {
+          if (depth >= 1) obj = obj c
+          if (esc) { esc = 0 }
+          else if (c == "\\") { esc = 1 }
+          else if (c == "\"") { in_str = 0 }
+          continue
+        }
+        if (c == "\"") {
+          in_str = 1
+          if (depth >= 1) obj = obj c
+          continue
+        }
+        if (depth == 0) {
+          if (c == "{") { depth = 1; obj = "{" }
+          else if (c == "]") { closed_arr = 1; break }
+        } else {
+          obj = obj c
+          if (c == "{") { depth++ }
+          else if (c == "}") {
+            depth--
+            if (depth == 0) {
+              if (obj ~ /"type"[ \t\r\n]*:[ \t\r\n]*"page"/) {
+                id = ""
+                if (match(obj, /"id"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
+                  v = substr(obj, RSTART, RLENGTH)
+                  sub(/^"id"[ \t\r\n]*:[ \t\r\n]*"/, "", v)
+                  sub(/"$/, "", v)
+                  id = v
+                }
+                print "ID:" id
+                exit 0
+              }
+              obj = ""
+            }
+          }
+        }
+      }
+      if (!closed_arr || in_str || depth != 0) exit 1
+      print "NONE"
+      exit 0
+    }
+  '
+}
+
+# Bring a running session's window forward: activate its first tab, or open one if it
+# has no window left.
+bring_forward() {
+  local target_host="$1" tabs res id=""
+  tabs="$(cdp GET /json/list "$PORT" "$target_host")" || return 1
+  res="$(first_page_tab_id "$tabs")" || return 1
+  if [ "$res" = "NONE" ]; then
+    cdp PUT "/json/new?about:blank" "$PORT" "$target_host" >/dev/null || return 1
+  elif [[ "$res" == ID:* ]]; then
+    id="${res#ID:}"
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    cdp GET "/json/activate/${id}" "$PORT" "$target_host" >/dev/null || return 1
+  else
+    return 1
+  fi
+}
+
 attach_to_running_session() {
   local attach_host="$1" attach_dir="$2"
   echo "Chrome is already running in debug mode on port ${PORT}."
@@ -1517,6 +1818,16 @@ attach_to_running_session() {
     done
     exit "$FAILED"
   fi
+  local failed=0
+  if ! bring_forward "$attach_host"; then
+    echo "  Could not bring its window forward; switch to Chrome yourself." >&2
+    failed=1
+  elif is_wsl && [ "$attach_host" != "linux" ]; then
+    # Windows may refuse to let a background process take the foreground.
+    echo "  Activated its window (if it did not come forward, check the taskbar)."
+  else
+    echo "  Brought its window forward."
+  fi
   echo "  DevTools: http://127.0.0.1:${PORT}"
   if [ -n "$PROFILE_NAME" ]; then
     echo "  To open a page: chrome-debug ${PROFILE_NAME} <url>"
@@ -1524,7 +1835,7 @@ attach_to_running_session() {
     echo "  To open a page: chrome-debug <url>"
   fi
   nat_note "$PORT" "$attach_host"
-  exit 0
+  exit "$failed"
 }
 
 # --- Serialize Launch / Attach Resolution -------------------------------------
