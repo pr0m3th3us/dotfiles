@@ -48,6 +48,7 @@ zsh-syntax-highlighting | optional | file:/usr/share/zsh-syntax-highlighting/zsh
 bat                     | optional | cmd:batcat,bat   | brew:bat     | apt:bat      | - | common/.zsh/40-aliases.zsh
 fd                      | optional | cmd:fdfind,fd    | brew:fd      | apt:fd-find  | - | common/.zsh/40-aliases.zsh
 xclip@unix              | optional | cmd:xclip        | -            | apt:xclip    | - | common/.zsh/os/wsl.zsh
+wl-clipboard@unix       | optional | cmd:wl-paste     | -            | apt:wl-clipboard | - | antigravity (WSL/Wayland image paste via WSLg)
 ss@unix                 | optional | cmd:ss           | -            | apt:iproute2 | - | common/.local/bin/chrome-debug (listener port scan)
 chrome                  | optional | file:/Applications/Google Chrome.app,~/Applications/Google Chrome.app,/Applications/Chromium.app,/mnt/c/Program Files/Google/Chrome/Application/chrome.exe,/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe,/usr/bin/google-chrome,/usr/bin/google-chrome-stable,/usr/bin/chromium,/usr/bin/chromium-browser | cask:google-chrome | - | manual:Install Google Chrome from https://www.google.com/chrome/ | common/.local/bin/chrome-debug
 rclone                  | optional | cmd:rclone       | brew:rclone  | -            | sh:d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && curl -fsSL -o "$d/i.sh" https://rclone.org/install.sh && sudo bash "$d/i.sh" | kno-hub:bin/rclone-sync (copy-only Drive sync for every hustle repo; fabo and maac-digital-ops call it)
