@@ -14,7 +14,8 @@ A modular, cross-platform dotfile repository using **GNU Stow** for configuratio
 ├── README.md                   # Documentation
 ├── reviews/                    # Code reviews, one dated folder each: YYYY-MM-DD-<slug>/review.md
 ├── tests/
-│   └── chrome-debug/           # chrome-debug tests: names, simulated WSL, and `run.sh` against a stand-in browser
+│   ├── chrome-debug/           # chrome-debug tests: names, simulated WSL, and `run.sh` against a stand-in browser
+│   └── remind/                 # remind CLI tests (`node --test tests/remind/`): help, parsing, symlinked entry points
 ├── scripts/
 │   ├── codex-config.sh         # Seeds ~/.codex/config.toml (status line, trust, fallback files)
 │   ├── terminal-profile.sh     # macOS: gives the current user the shared Terminal.app profile (run once per account)

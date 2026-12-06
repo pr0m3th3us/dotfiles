@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// remind 0.2.1
+// remind 0.3.0
 // Helper for the /remind skill: keeps a repo's reminders in reminders/<ID>.md and mirrors each one to
 // the user's Google Tasks (always) and Google Calendar (when it has a time).
 // Plain Node 22+, no dependencies. Procedures live in ../SKILL.md.
@@ -16,6 +16,10 @@ import { homedir, hostname } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { randomBytes, createHash } from 'node:crypto'
+
+import { createHelp, parseOptions, terminalColor, terminalWidth, isDirectExecution, isVersionRequest, isHelpRequest } from './cli.mjs'
+
+export const VERSION = '0.3.0'
 
 const CONF = join(homedir(), '.config', 'remind')
 const CLIENT = join(CONF, 'client.json')
@@ -194,7 +198,7 @@ function googleNotes(doc, root) {
 // Google OAuth (installed-app loopback flow with PKCE) and API calls
 // ---------------------------------------------------------------------------
 function client() {
-  if (!existsSync(CLIENT)) die(`no OAuth client at ${CLIENT}; run: remind.mjs auth --client <path to a Desktop OAuth client JSON>`)
+  if (!existsSync(CLIENT)) die(`no OAuth client at ${CLIENT}; run: remind auth --client <path to a Desktop OAuth client JSON>`)
   const raw = readJson(CLIENT)
   const c = raw.installed || raw.web
   if (!c?.client_id) die(`${CLIENT} is not an OAuth client file`)
@@ -210,7 +214,7 @@ async function tokenRequest(params) {
   })
   const json = await res.json()
   if (!res.ok) {
-    if (json.error === 'invalid_grant') die('Google refused the saved login (expired or revoked; an app in "Testing" status expires it after 7 days). Run: remind.mjs auth')
+    if (json.error === 'invalid_grant') die('Google refused the saved login (expired or revoked; an app in "Testing" status expires it after 7 days). Run: remind auth')
     die(`token request failed: ${json.error} ${json.error_description || ''}`)
   }
   return json
@@ -218,7 +222,7 @@ async function tokenRequest(params) {
 
 async function accessToken() {
   const t = readJson(TOKEN, null)
-  if (!t?.refresh_token) die('not connected to Google yet; run: remind.mjs auth')
+  if (!t?.refresh_token) die('not connected to Google yet; run: remind auth')
   if (t.access_token && t.expiry > Date.now() + 60_000) return t.access_token
   const json = await tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refresh_token })
   writeSecret(TOKEN, { ...t, access_token: json.access_token, expiry: Date.now() + json.expires_in * 1000 })
@@ -297,7 +301,7 @@ function reminderFiles(root) {
 
 function newReminder(title, args) {
   const root = repoRoot() || die('run inside a git repo')
-  if (!title) die('usage: new "<title>" --due YYYY-MM-DD [--time HH:MM] [--duration MIN] [--source <path>]...')
+  if (!title) die('usage: remind new "<title>" --due YYYY-MM-DD [--time HH:MM] [--duration MIN] [--source <path>]...')
   if (!DATE_RE.test(args.due || '')) die('--due YYYY-MM-DD is required')
   if (args.time && !TIME_RE.test(args.time)) die('--time must be HH:MM (24-hour, local time)')
   const code = repoCode(root)
@@ -406,48 +410,99 @@ async function list(args) {
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
-function parseArgs(argv) {
-  const pos = []
-  const args = { source: [] }
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
-    if (!a.startsWith('--')) { pos.push(a); continue }
-    const key = a.slice(2)
-    const next = argv[i + 1]
-    const val = next === undefined || next.startsWith('--') ? true : (i++, next)
-    if (key === 'source') args.source.push(val)
-    else args[key] = val
+function parseArgs(args) {
+  const source = (inline, args, i, opt) => {
+    const value = inline ?? args[++i]
+    if (!value || value.startsWith('--')) die('--source requires a value')
+    return { value: [...(opt.source || []), value], index: i }
   }
-  return { pos, args }
+  const { pos, opt } = parseOptions(args, { booleans: ['all', 'no-calendar'], values: ['client', 'due', 'time', 'duration', 'agent', 'reason'], custom: { source } })
+  return { pos, opt: { source: [], ...opt } }
 }
 
-const USAGE = `remind <command>
-  auth [--client <file>]        sign in to Google (once); pushes this repo's unpushed reminders
-  new "<title>" --due YYYY-MM-DD [--time HH:MM] [--duration MIN] [--source <path>]...
-                                create reminders/<ID>.md (not pushed yet)
-  push <ID> [--no-calendar]     create or update the Google Task (and Calendar event if it has a time)
-  show <ID>                     print the reminder and its Google state; works from any repo
-  list [--all]                  this repo's reminders (open only unless --all)
-  sync                          pull done or deleted state back from Google Tasks
-  done <ID> [--reason <text>]   complete the task in Google and mark DONE
-  cancel <ID> [--reason <text>] delete the task and event in Google and mark CANCELLED
-  Any command takes --agent <name> for updated_by (default claude).`
+export function renderHelp({ width = 88, color = false } = {}) {
+  const { title, section, text, row, command, example, finish } = createHelp({ width, color, commands: 'remind auth new push show list sync done cancel version help'.split(' ') })
+  title('remind', VERSION, 'Keep reminders in your repo and mirror them to Google Tasks and Calendar.')
+  section('At a glance')
+  text('Each reminder lives in reminders/<ID>.md. IDs use a repo code and number, such as MDO-3. Status: OPEN, DONE or CANCELLED.')
+  row('Summary', 'The brief Google shows; write it before pushing.')
+  row('Details', 'Full context and links to source files.')
+  row('Log', 'Dated changes to the reminder.')
+  text('A due date creates a Google Task. Adding a time also creates a Calendar event; Tasks stores only the date.')
+  section('Commands')
+  for (const line of [
+    'remind new "<title>" --due YYYY-MM-DD — Create a local reminder.',
+    'remind push <ID> — Create or update its Google mirrors.',
+    'remind show <ID> — Read the brief and live Google state.',
+    'remind list — Browse this repo’s open reminders.',
+    'remind sync — Pull completions and deletions from Google Tasks.',
+    'remind done <ID> — Complete a reminder.',
+    'remind cancel <ID> — Cancel a reminder.',
+    'remind auth — Sign in to Google.',
+    'remind version — Show the installed release.',
+    'remind help — Show this page.',
+  ]) example(line)
+  section('Usage')
+  command('remind <command> [arguments] [options]')
+  text('Run new, list and sync inside a Git repo. Commands taking an ID find its repo through the local registry or nearby project folders. Help, --help, -h and no arguments show this page without signing in or changing files. Options may precede or follow the command; -- ends option parsing.')
+  section('Create and update')
+  command('remind new "<title>" --due YYYY-MM-DD [--time HH:MM] [--duration MIN] [--source <path>]...', 'Create reminders/<ID>.md locally, without pushing. Write Summary and Details, then push. Repeat --source to link several files. Time uses the machine’s local timezone; duration defaults to 15 minutes when timed.')
+  command('remind push <ID> [--no-calendar]', 'Create or update the Google Task and, when timed, its Calendar event. Only OPEN reminders with a nonempty Summary can be pushed. Calendar alerts fire 30 minutes before and at the start.')
+  text('To move or reword a reminder, edit title, due, time or Summary in its file, then push the same ID again. Removing time removes its event. --no-calendar skips Calendar creation and removes an existing event.')
+  section('Browse and sync')
+  command('remind list [--all]', 'List this repo’s OPEN reminders by due date and time. --all includes DONE and CANCELLED reminders. Overdue dates and reminders not yet pushed are marked. Does not contact Google.')
+  command('remind show <ID>', 'Print the local file and live Google state when connected. If Google is unavailable, still print the brief. Works across repos on this machine.')
+  command('remind sync', 'Pull completed or deleted Tasks back into this repo’s OPEN reminders, then list open reminders. Deleted Tasks become CANCELLED and their Calendar events are removed. Tasks moved between lists are rediscovered. Does not push local edits.')
+  section('Close')
+  command('remind done <ID> [--reason <text>]', 'Complete the Google Task and mark the local file DONE. The Calendar event is kept.')
+  command('remind cancel <ID> [--reason <text>]', 'Delete the Google Task and Calendar event and mark the local file CANCELLED.')
+  section('Files and setup')
+  command('remind auth [--client <file>]', 'One-time Google sign-in per machine, opening a browser. --client installs a Desktop OAuth client JSON. After sign-in, push this repo’s OPEN reminders that have not been pushed yet.')
+  text('OAuth client and tokens live in ~/.config/remind/, outside repos. A Google OAuth app in Testing loses its login after seven days; use In production for continued access.')
+  text('reminders/config.json stores the repo’s fixed code. Optional "list" selects an existing Google Tasks list by title, ignoring case; a missing list warns and falls back to the default. Existing reminders keep their saved list. ~/.config/remind/repos.json maps codes to repos; config.json in that same machine directory can override the host tag.')
+  text('Google titles include the reminder ID and machine tag. Keep credentials and private account data out of reminder files and source links.')
+  section('Examples')
+  for (const line of [
+    'remind new "Review launch" --due 2026-12-15 --time 10:00 --duration 30 --source docs/launch.md',
+    'remind push MDO-3 --agent codex',
+    'remind list --all',
+    'remind show MDO-3',
+    'remind done MDO-3 --reason "Review finished" --agent codex',
+  ]) example(line)
+  section('Options')
+  row('--agent <name>', 'Stamp updated_by on writes; defaults to claude. Other agents should supply their name.')
+  row('--color[=<mode>]', 'Force color, or choose always, never or auto. Auto uses terminal detection and NO_COLOR.')
+  row('--no-color', 'Plain output. Piped help is plain by default; help wraps to terminal width and is plain below 40 columns.')
+  command('remind version | remind --version | remind -v')
+  command('remind help | remind --help | remind -h')
+  return finish()
+}
 
-const [cmd, ...rest] = process.argv.slice(2)
-const { pos, args } = parseArgs(rest)
-try {
-  switch (cmd) {
-    case 'auth': await auth(args); break
-    case 'new': newReminder(pos[0], args); break
-    case 'push': await push(pos[0], args); break
-    case 'show': await show(pos[0]); break
-    case 'list': await list(args); break
-    case 'sync': await sync(args); break
-    case 'done': await close(pos[0], 'DONE', args); break
-    case 'cancel': await close(pos[0], 'CANCELLED', args); break
-    default: console.log(USAGE); if (cmd && cmd !== 'help' && cmd !== '--help') process.exit(1)
+const COMMANDS = ['auth', 'new', 'push', 'show', 'list', 'sync', 'done', 'cancel']
+
+export async function main(args = process.argv.slice(2)) {
+  // Help and version never sign in or touch files, even beside an incomplete command.
+  const { pos, opt } = parseArgs(args)
+  const [command, ...rest] = pos
+  const color = terminalColor(opt)
+  if (isVersionRequest(command, opt)) { console.log(`remind ${VERSION}`); return 0 }
+  if (isHelpRequest(command, opt)) { console.log(renderHelp({ width: terminalWidth(88), color })); return 0 }
+  if (!COMMANDS.includes(command)) die(`unknown command "${command}"; try: remind help`)
+  if (command === 'new') { newReminder(rest.join(' '), opt); return 0 }
+  if (['push', 'show', 'done', 'cancel'].includes(command)) {
+    if (rest.length !== 1) die(`usage: remind ${command} <ID>`)
+    const [id] = rest
+    if (command === 'push') await push(id, opt)
+    else if (command === 'show') await show(id)
+    else await close(id, command === 'done' ? 'DONE' : 'CANCELLED', opt)
+    return 0
   }
-} catch (e) {
-  console.error(`remind: ${e.message}`)
-  process.exit(1)
+  if (rest.length) die(`usage: remind ${command}`)
+  if (command === 'auth') await auth(opt)
+  else if (command === 'list') await list(opt)
+  else await sync(opt)
+  return 0
+}
+if (isDirectExecution(import.meta.url)) {
+  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(`remind: ${e.message}`); process.exitCode = 1 })
 }
