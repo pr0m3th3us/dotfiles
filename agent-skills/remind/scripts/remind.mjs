@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// remind 0.3.0
+// remind 0.3.1
 // Helper for the /remind skill: keeps a repo's reminders in reminders/<ID>.md and mirrors each one to
 // the user's Google Tasks (always) and Google Calendar (when it has a time).
 // Plain Node 22+, no dependencies. Procedures live in ../SKILL.md.
@@ -11,7 +11,7 @@
 //   ~/.config/remind/config.json  optional {"host": "<name>"}: the machine tag on Google titles
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, chmodSync, copyFileSync } from 'node:fs'
-import { join, basename, relative } from 'node:path'
+import { join, basename, dirname, relative } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -19,7 +19,7 @@ import { randomBytes, createHash } from 'node:crypto'
 
 import { createHelp, parseOptions, terminalColor, terminalWidth, isDirectExecution, isVersionRequest, isHelpRequest } from './cli.mjs'
 
-export const VERSION = '0.3.0'
+export const VERSION = '0.3.1'
 
 const CONF = join(homedir(), '.config', 'remind')
 const CLIENT = join(CONF, 'client.json')
@@ -64,10 +64,29 @@ function repoRoot(cwd = process.cwd()) {
   try { return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch { return null }
 }
 
+/** The main checkout of the repo that holds `root`: `root` itself, unless it is a linked worktree. */
+function mainRoot(root) {
+  try {
+    const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    return basename(common) === '.git' ? dirname(common) : root
+  } catch { return root }
+}
+
+/**
+ * reminders/config.json of `root`. A worktree or branch cut before the file was committed has none, so it
+ * falls back to the main checkout's: its reminders keep the repo's code and Google Tasks list.
+ */
+function readConfig(root) {
+  const own = join(root, 'reminders', 'config.json')
+  if (existsSync(own)) return readJson(own, {})
+  const home = mainRoot(root)
+  return home === root ? {} : readJson(join(home, 'reminders', 'config.json'), {})
+}
+
 /** The repo's reminder code (MDO for maac-digital-ops), fixed on first use in reminders/config.json. */
 function repoCode(root) {
   const cfgPath = join(root, 'reminders', 'config.json')
-  let code = readJson(cfgPath, {}).code
+  let code = readConfig(root).code
   if (!code) {
     const parts = basename(root).split(/[-_.\s]+/).filter(Boolean)
     code = (parts.length > 1 ? parts.map((p) => p[0]).join('') : parts[0].slice(0, 3)).toUpperCase().replace(/[^A-Z0-9]/g, '')
@@ -78,8 +97,9 @@ function repoCode(root) {
   }
   if (!CODE_RE.test(code)) die(`code "${code}" in ${cfgPath} must be 2 to 6 capital letters or digits, starting with a letter`)
   const repos = readJson(REPOS, {})
-  if (repos[code] && repos[code] !== root) die(`code ${code} already belongs to ${repos[code]}; set another "code" in ${cfgPath}`)
-  if (repos[code] !== root) { repos[code] = root; mkdirSync(CONF, { recursive: true, mode: 0o700 }); writeFileSync(REPOS, JSON.stringify(repos, null, 2) + '\n') }
+  const home = mainRoot(root)
+  if (repos[code] && repos[code] !== root && repos[code] !== home) die(`code ${code} already belongs to ${repos[code]}; set another "code" in ${cfgPath}`)
+  if (!repos[code]) { repos[code] = home; mkdirSync(CONF, { recursive: true, mode: 0o700 }); writeFileSync(REPOS, JSON.stringify(repos, null, 2) + '\n') }
   return code
 }
 
@@ -89,7 +109,7 @@ function repoCode(root) {
  * recorded in their `google_list` (or the default list for ones pushed before this existed).
  */
 async function pickList(root) {
-  const want = readJson(join(root, 'reminders', 'config.json'), {}).list
+  const want = readConfig(root).list
   if (!want) return '@default'
   const lists = (await api('GET', `${TASKS}/users/@me/lists?maxResults=100`))?.items || []
   const hit = lists.find((l) => l.title.trim().toLowerCase() === String(want).trim().toLowerCase())
@@ -135,7 +155,10 @@ function discover(code) {
 function locate(id) {
   const m = String(id).toUpperCase().match(ID_RE)
   if (!m) die(`"${id}" is not a reminder ID (like MDO-3)`)
-  const root = readJson(REPOS, {})[m[1]] || discover(m[1]) || repoRoot()
+  // The checkout you are standing in wins, so a reminder made in a worktree is found there, not only in the main checkout.
+  const here = repoRoot()
+  const has = (r) => r && existsSync(join(r, 'reminders', `${m[1]}-${m[2]}.md`))
+  const root = [here, readJson(REPOS, {})[m[1]]].find(has) || discover(m[1]) || here
   const file = root && join(root, 'reminders', `${m[1]}-${m[2]}.md`)
   if (!file || !existsSync(file)) die(`no reminder ${m[0]} (looked in ${root ? join(root, 'reminders') : 'no repo'})`)
   return { id: m[0], root, file }
@@ -147,7 +170,7 @@ function scalar(raw) {
   if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) return s.slice(1, -1).replace(/''/g, "'")
   return s
 }
-const quote = (v) => (v === '' || /[:#\[\]{}',]|^\s|\s$/.test(v) ? `'${v.replace(/'/g, "''")}'` : v)
+const quote = (v) => (v === '' || /[:#\[\]{}',]|^[@`!&*|>%?-]|^\s|\s$/.test(v) ? `'${v.replace(/'/g, "''")}'` : v)
 const KEYS = ['id', 'title', 'status', 'due', 'time', 'duration', 'created', 'updated', 'updated_by', 'host', 'sources', 'google_task', 'google_event']
 
 function parse(text) {
@@ -305,7 +328,10 @@ function newReminder(title, args) {
   if (!DATE_RE.test(args.due || '')) die('--due YYYY-MM-DD is required')
   if (args.time && !TIME_RE.test(args.time)) die('--time must be HH:MM (24-hour, local time)')
   const code = repoCode(root)
-  const n = reminderFiles(root).reduce((max, f) => Math.max(max, Number(f.match(/-(\d+)\.md$/)[1])), 0) + 1
+  // Number past the main checkout's reminders too, so a worktree or branch never reuses an ID main already has.
+  const home = mainRoot(root)
+  const n = [...reminderFiles(root), ...(home === root ? [] : reminderFiles(home))].reduce((max, f) => Math.max(max, Number(f.match(/-(\d+)\.md$/)[1])), 0) + 1
+  mkdirSync(join(root, 'reminders'), { recursive: true })
   const id = `${code}-${n}`
   const fm = { id, title, status: 'OPEN', due: args.due, created: today(), updated: today(), updated_by: args.agent || 'claude', host: hostTag(), sources: args.source }
   if (args.time) { fm.time = args.time; fm.duration = args.duration || '15' }
@@ -366,10 +392,18 @@ async function show(id) {
   console.log(readFileSync(file, 'utf8'))
 }
 
+/** Reminders pushed before lists existed carry no google_list: find the list that holds the task and record it. */
+async function backfillList(f, doc) {
+  if (doc.fm.google_list || !doc.fm.google_task) return
+  if (await adopt(doc.fm)) { persist(f, doc); console.log(`${doc.fm.id}: google_list recorded`) }
+  else console.log(`${doc.fm.id}: no task titled "[${doc.fm.id}] ..." found in any Google Tasks list`)
+}
+
 async function sync(args) {
   const root = repoRoot() || die('run inside a git repo')
   for (const f of reminderFiles(root)) {
     const doc = load(f)
+    await backfillList(f, doc)
     if (doc.fm.status !== 'OPEN' || !doc.fm.google_task) continue
     let state = await liveState(doc.fm)
     if (state === 'deleted in Google' && (await adopt(doc.fm))) { persist(f, doc); state = await liveState(doc.fm) }

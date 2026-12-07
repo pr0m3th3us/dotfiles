@@ -12,7 +12,7 @@ host: mac
 sources: [bugs/cdebug-personal-opens-wrong-profile/wsl-live-check.sh, bugs/cdebug-personal-opens-wrong-profile/bug.md, reviews/2026-12-04-cdebug-personal-opens-wrong-profile/review.md]
 google_task: X21MdVVzNGtMYXd0NHN1eg
 google_event: lrevvvgvgpg6h84rvu8rada1u8
-google_list: @default
+google_list: '@default'
 ---
 
 # DOT-1: Run WSL live check for cdebug personal fix (P2)

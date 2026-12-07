@@ -2,7 +2,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -95,4 +95,28 @@ test('new: options may precede the command, --source repeats, an unquoted title 
   assert.match(text, /^title: Review launch$/m)
   assert.match(text, /^updated_by: codex$/m)
   assert.match(text, /^sources: \[one\.md, two\.md\]$/m)
+})
+
+test('new: a value that starts with a YAML indicator such as @ is written quoted', () => {
+  const cwd = sandbox()
+  assert.equal(spawnSync('git', ['init', '-q', cwd]).status, 0)
+  assert.equal(cli(['new', 'Quote check', '--due', '2026-12-15', '--source', '@default'], { cwd }).status, 0)
+  assert.match(readFileSync(join(cwd, 'reminders', readdirSync(join(cwd, 'reminders')).find((f) => f.endsWith('.md'))), 'utf8'), /^sources: \['@default'\]$/m)
+})
+
+test('new: a worktree cut before config.json existed keeps the repo code and numbers past main', () => {
+  const cwd = sandbox()
+  const git = (...args) => spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' })
+  assert.equal(git('init', '-q', '-b', 'main').status, 0)
+  assert.equal(git('commit', '-q', '--allow-empty', '-m', 'before reminders').status, 0)
+  mkdirSync(join(cwd, 'reminders'))
+  writeFileSync(join(cwd, 'reminders', 'config.json'), '{"code":"WT","list":"Worktrees"}\n')
+  writeFileSync(join(cwd, 'reminders', 'WT-4.md'), '---\nid: WT-4\n---\n')
+  git('add', '-A'); assert.equal(git('commit', '-q', '-m', 'add reminders').status, 0)
+  const tree = join(cwd, '.worktrees', 'old')
+  assert.equal(git('worktree', 'add', '-q', '--detach', tree, 'HEAD~1').status, 0)
+  const result = cli(['new', 'From a worktree', '--due', '2026-12-15'], { cwd: tree, env: { HOME: cwd } })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /^WT-5\t/)
+  assert.equal(readdirSync(join(tree, 'reminders')).includes('config.json'), false)
 })

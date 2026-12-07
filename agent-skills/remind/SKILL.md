@@ -57,6 +57,11 @@ repo. `remind help` lists the commands; `show` resolves an ID from any repo on t
   goes in that list and the list's id is saved as `google_list` in the reminder file; if the list does not
   exist, the helper warns and uses the default list. Reminders already pushed stay in the list they are in.
   Without the key, nothing changes. Create the list in Google Tasks first.
+  The key lives in each repo's committed `reminders/config.json`, so every repo sets its own (MAAC: `MAAC`,
+  Investology: `Investology`, Fabo: `Fabo`, kno-hub: `Knohub`, dotfiles: `Dotfiles`). A worktree or branch cut
+  before that file was committed reads the main checkout's copy, so it keeps the same code and list, and
+  numbers new reminders past the main checkout's, so IDs never collide.
+  `sync` also fills in a missing `google_list` on older reminders by finding the list that holds their task.
 - **Time lives on Calendar, not in Tasks.** The Google Tasks API stores only a date (it drops any time of
   day), so a Task can never show a time. The time is the Calendar event, with alerts 30 minutes before and
   at the start. Tell the user this when they give a time.
