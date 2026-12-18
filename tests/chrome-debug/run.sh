@@ -249,11 +249,20 @@ run_cd -- --new alpha -p "$PL"
 mkdir -p "$H/.chrome-debug-acct/Default"
 printf '%s\n' '{"profile":{"info_cache":{"Default":{"user_name":"","gaia_name":"Display Name"}}}}' > "$H/.chrome-debug-acct/Local State"
 printf '%s\n' '{"account_info":[{"email":"real@example.com"}]}' > "$H/.chrome-debug-acct/Default/Preferences"
+mkdir -p "$H/.chrome-debug-acct-one"
+printf 'one@example.com\n' > "$H/.chrome-debug-acct-one/.account"
+mkdir -p "$H/.chrome-debug-acct-named"
+printf 'named@example.com\r\n  Custom\tName  \r\n' > "$H/.chrome-debug-acct-named/.account"
+mkdir -p "$H/.chrome-debug-acct-blank"
+printf 'blank@example.com\n   \n' > "$H/.chrome-debug-acct-blank/.account"
 run_cd -- --list
 check "list shows a closed endpoint as not answering" bash -c "printf '%s\n' \"\$1\" | grep '^gamma ' | grep -q 'not answering'" _ "$OUT"
 check "list never shows a closed endpoint as running" bash -c "! printf '%s\n' \"\$1\" | grep '^gamma ' | grep -q '● port'" _ "$OUT"
 check "list shows a confirmed endpoint as running" bash -c "printf '%s\n' \"\$1\" | grep '^alpha ' | grep -q '● port $PL'" _ "$OUT"
 check "list keeps an empty email out of the name column" bash -c "printf '%s\n' \"\$1\" | grep '^acct ' | grep -q 'real@example.com *Display Name'" _ "$OUT"
+check "list keeps (.account file) when .account has one line" bash -c "printf '%s\n' \"\$1\" | grep '^acct-one ' | grep -q 'one@example.com *(\.account file)'" _ "$OUT"
+check "list shows trimmed custom name from .account line 2" bash -c "printf '%s\n' \"\$1\" | grep '^acct-named ' | grep -q 'named@example.com *Custom Name  *○ stopped'" _ "$OUT"
+check "list falls back to (.account file) when .account line 2 is blank" bash -c "printf '%s\n' \"\$1\" | grep '^acct-blank ' | grep -q 'blank@example.com *(\.account file)'" _ "$OUT"
 run_cd -- --status gamma
 check "status for a closed endpoint fails" [ "$RC" -eq 1 ]
 check "status for a closed endpoint says so" has "not answering"
@@ -351,6 +360,96 @@ check "'--status stop' leaves active default personal alive" alive "--user-data-
 run_cd -- --stop personal
 check "explicit stop of default personal succeeds" [ "$RC" -eq 0 ]
 check "explicit stop removed personal" gone "--user-data-dir=$H/.chrome-debug-personal"
+
+# --- Profile attributes (--name, --account) and port switching (--port) -----------
+echo "profile attributes and port switching"
+mkdir -p "$H/.chrome-debug-attr/Default"
+printf '%s\n' '{"profile":{"info_cache":{"Default":{"user_name":"chrome@example.com","gaia_name":"Chrome Name"}}}}' > "$H/.chrome-debug-attr/Local State"
+
+run_cd -- attr --name "My Custom Name"
+check "--name succeeds without launching" [ "$RC" -eq 0 ]
+check "--name confirms update" has "Updated name for 'attr': My Custom Name"
+check "--name does not start a browser" gone "--user-data-dir=$H/.chrome-debug-attr"
+run_cd -- --list
+check "--name overrides NAME while keeping Chrome ACCOUNT" bash -c "printf '%s\n' \"\$1\" | grep '^attr ' | grep -q 'chrome@example.com *My Custom Name'" _ "$OUT"
+
+run_cd -- attr --account "override@example.com"
+check "--account succeeds without launching" [ "$RC" -eq 0 ]
+check "--account confirms update" has "Updated account for 'attr': override@example.com"
+run_cd -- --list
+check "--account overrides ACCOUNT while keeping .name" bash -c "printf '%s\n' \"\$1\" | grep '^attr ' | grep -q 'override@example.com *My Custom Name'" _ "$OUT"
+
+run_cd -- attr --name "Both Name" --account "both@example.com"
+check "--name and --account work together" [ "$RC" -eq 0 ]
+run_cd -- --list
+check "combined update reflects both values" bash -c "printf '%s\n' \"\$1\" | grep '^attr ' | grep -q 'both@example.com *Both Name'" _ "$OUT"
+
+run_cd CHROME_DEBUG_DEFAULT_PROFILE=personal -- --name "Nope"
+check "--name without profile refuses even with default profile" [ "$RC" -ne 0 ]
+check "--name without profile leaves personal untouched" [ ! -e "$H/.chrome-debug-personal/.name" ]
+
+run_cd -- attr --name "   "
+check "blank --name fails" [ "$RC" -ne 0 ]
+run_cd -- attr --account "   "
+check "blank --account fails" [ "$RC" -ne 0 ]
+run_cd -- --new attr --name "Nope"
+check "--new with --name fails" [ "$RC" -ne 0 ]
+run_cd -- attr --name "Typo" Extra
+check "unquoted multi-word --name fails instead of launching URL" [ "$RC" -ne 0 ]
+check "unquoted multi-word --name starts no browser" gone "--user-data-dir=$H/.chrome-debug-attr"
+
+# Legacy 2-line .account still wins over Chrome, and .name wins over line 2.
+mkdir -p "$H/.chrome-debug-legacy"
+printf 'legacy@example.com\nLegacy Line2\n' > "$H/.chrome-debug-legacy/.account"
+run_cd -- legacy --account "legacy2@example.com"
+check "--account updates legacy file" [ "$RC" -eq 0 ]
+run_cd -- --list
+check "--account preserves legacy line 2 when .name absent" bash -c "printf '%s\n' \"\$1\" | grep '^legacy ' | grep -q 'legacy2@example.com *Legacy Line2'" _ "$OUT"
+run_cd -- legacy --name "New .name"
+run_cd -- --list
+check ".name overrides legacy .account line 2" bash -c "printf '%s\n' \"\$1\" | grep '^legacy ' | grep -q 'legacy2@example.com *New \.name'" _ "$OUT"
+
+# Port switching with --port
+new_port; PA1=$PORT_OUT
+new_port; PA2=$PORT_OUT
+new_port; PB1=$PORT_OUT
+run_cd -- attr --port "$PA1"
+check "--port starts stopped profile on requested port" [ "$RC" -eq 0 ]
+run_cd -- --status attr
+check "attr runs on PA1" has "127.0.0.1:$PA1"
+
+run_cd -- attr --port "$PA1"
+check "--port on same port attaches without restart" [ "$RC" -eq 0 ]
+check "--port on same port reports already running" has "already running in debug mode on port $PA1"
+
+# Another Chrome profile holds PB1 -> refuse without stopping attr.
+run_cd -- legacy --port "$PB1"
+check "legacy starts on PB1" [ "$RC" -eq 0 ]
+run_cd -- attr --name "Unchanged" --port "$PB1"
+check "--port refuses port held by another profile" [ "$RC" -ne 0 ]
+check "--port says unavailable for another profile" has "unavailable"
+check "failed --port leaves attr running on old port" alive "--remote-debugging-port=$PA1"
+check "failed --port does not apply --name" bash -c '[ "$(cat "$1")" = "Both Name" ]' _ "$H/.chrome-debug-attr/.name"
+run_cd -- --stop legacy
+
+# Non-Chrome listener holds PB1 -> refuse without stopping attr.
+python3 -c "import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', $PB1)); s.listen(1); time.sleep(15)" &
+BUSY_PID=$!
+sleep 0.4
+run_cd -- attr --port "$PB1"
+check "--port refuses port held by non-Chrome process" [ "$RC" -ne 0 ]
+check "--port says unavailable for non-Chrome process" has "unavailable"
+check "failed --port keeps attr running on PA1" alive "--remote-debugging-port=$PA1"
+kill "$BUSY_PID" 2>/dev/null; wait "$BUSY_PID" 2>/dev/null || true
+
+# Free port PA2 -> stops attr on PA1 and reopens on PA2.
+run_cd -- attr --port "$PA2"
+check "--port switches running profile to free port" [ "$RC" -eq 0 ]
+check "--port announces switch" has "Switching profile 'attr' from port $PA1 to port $PA2"
+check "old port instance is stopped" gone "--remote-debugging-port=$PA1"
+run_cd -- --status attr
+check "attr now runs on PA2" has "127.0.0.1:$PA2"
+run_cd -- --stop attr
 
 echo
 echo "passed: $PASS  failed: $FAIL"
