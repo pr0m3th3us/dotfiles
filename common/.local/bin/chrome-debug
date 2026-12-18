@@ -22,6 +22,10 @@ USER_DATA_DIR=""
 CUSTOM_PROFILE=0
 NEW_PROFILE=0
 HEADLESS=0
+SET_NAME=""
+SET_NAME_GIVEN=0
+SET_ACCOUNT=""
+SET_ACCOUNT_GIVEN=0
 ACTION="launch"
 TARGET_URLS=()
 
@@ -60,8 +64,13 @@ Arguments:
   [url ...]               One or more URLs to open in the session.
 
 Options:
-  -p, --port <port>       Explicit remote debugging port (default: auto, next free >= 9222)
+  -p, --port <port>       Explicit remote debugging port (default: auto, next free >= 9222).
+                          If the profile is already running on another port, checks that
+                          <port> is available, stops the current instance, and reopens
+                          on <port>; refuses if <port> is unavailable.
   -d, --profile <name|dir> Profile name or custom user data directory
+  --name <label>          Set the display name shown in the NAME column of --list
+  --account <email>       Set the account label shown in the ACCOUNT column of --list
   --new                   Allow creating a profile for a name that has no folder yet
   --open, open            Launch or attach (the default action). A profile folder named
                           'open' is still selected by 'open' on its own.
@@ -82,10 +91,14 @@ Examples:
   chrome-debug --status
   chrome-debug --status kalpchitra
   chrome-debug --stop kalpchitra
+  chrome-debug kalpchitra --name "Kalpchitra"
+  chrome-debug kalpchitra --account admin@example.com
+  chrome-debug kalpchitra --port 9333
   chrome-debug --list                    # check here before creating a new profile
 
-An account is read from the profile's Chrome sign-in. If a profile is not signed
-in to Chrome, label it by hand:  echo you@gmail.com > "<profile-dir>/.account"
+Account and display name are read from the profile's Chrome sign-in unless
+overridden with --account (saved in <profile-dir>/.account) or --name (saved in
+<profile-dir>/.name; a legacy second line in .account is still read as a fallback).
 
 Environment:
   CHROME_DEBUG_CHROME     Browser binary to use instead of the detected one (e.g. Linux
@@ -245,6 +258,18 @@ while [ $# -gt 0 ]; do
     --new)
       NEW_PROFILE=1
       shift
+      ;;
+    --name)
+      [ $# -ge 2 ] || { echo "Error: --name requires a value" >&2; exit 1; }
+      SET_NAME="$2"
+      SET_NAME_GIVEN=1
+      shift 2
+      ;;
+    --account)
+      [ $# -ge 2 ] || { echo "Error: --account requires a value" >&2; exit 1; }
+      SET_ACCOUNT="$2"
+      SET_ACCOUNT_GIVEN=1
+      shift 2
       ;;
     --open)
       set_action "launch" "$1"
@@ -428,11 +453,24 @@ launch_host() {
   fi
 }
 
+if [ "$SET_NAME_GIVEN" -eq 1 ]; then
+  SET_NAME="$(printf '%s' "$SET_NAME" | tr '\r\n\t' '   ' | sed 's/^ *//; s/ *$//')"
+  [ -n "$SET_NAME" ] || { echo "Error: --name requires a non-empty value" >&2; exit 1; }
+fi
+if [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+  SET_ACCOUNT="$(printf '%s' "$SET_ACCOUNT" | tr -d '[:space:]')"
+  [ -n "$SET_ACCOUNT" ] || { echo "Error: --account requires a non-empty value" >&2; exit 1; }
+fi
+
 # --- Pick the profile among the bare words ------------------------------------
 # An existing folder wins over the URL guess (work.prod) and over `open` as a verb.
 # Status and stop never guess URLs: they accept at most one literal profile operand.
 resolve_win_userprofile
 if [ "$ACTION" != "launch" ]; then
+  if [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+    echo "Error: --name/--account cannot be used with --${ACTION}" >&2
+    exit 1
+  fi
   if [ "$OPEN_WORD" -eq 1 ]; then
     OPERANDS=("open" ${OPERANDS[@]+"${OPERANDS[@]}"})
     OPEN_WORD=0
@@ -489,11 +527,38 @@ else
     echo "  to use it as a name: chrome-debug --new -d <name>" >&2
     exit 1
   fi
+  if [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+    if [ "$NEW_PROFILE" -eq 1 ]; then
+      echo "Error: --new cannot be used with --name/--account" >&2
+      exit 1
+    fi
+    if [ "$CUSTOM_PROFILE" -eq 0 ]; then
+      echo "Error: --name/--account requires a profile name or -d <path>" >&2
+      exit 1
+    fi
+    if [ "$ACTION_EXPLICIT" != "--open" ] && [ "$PORT_SPECIFIED" -eq 0 ] \
+       && ! { [ "$OPEN_WORD" -eq 1 ] && [ "$PROFILE_ARG" != "open" ]; } \
+       && [ ${#TARGET_URLS[@]} -gt 0 ]; then
+      echo "Error: unexpected argument(s) with --name/--account: ${TARGET_URLS[*]}" >&2
+      exit 1
+    fi
+  fi
+fi
+
+SHOULD_OPEN=1
+if [ "$ACTION" = "launch" ] && { [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; }; then
+  SHOULD_OPEN=0
+  if [ "$ACTION_EXPLICIT" = "--open" ] || [ "$PORT_SPECIFIED" -eq 1 ] || [ ${#TARGET_URLS[@]} -gt 0 ]; then
+    SHOULD_OPEN=1
+  elif [ "$OPEN_WORD" -eq 1 ] && [ "$PROFILE_ARG" != "open" ]; then
+    SHOULD_OPEN=1
+  fi
 fi
 
 # Default profile (used by the cdebug alias): applies only when no profile and no
-# explicit port were given, and never to --list.
+# explicit port were given, and never to --list or attribute updates.
 if [ -z "$PROFILE_ARG" ] && [ "$CUSTOM_PROFILE" -eq 0 ] && [ "$PORT_SPECIFIED" -eq 0 ] \
+   && [ "$SET_NAME_GIVEN" -eq 0 ] && [ "$SET_ACCOUNT_GIVEN" -eq 0 ] \
    && [ "$ACTION" != "list" ] && [ -n "${CHROME_DEBUG_DEFAULT_PROFILE:-}" ]; then
   PROFILE_ARG="$CHROME_DEBUG_DEFAULT_PROFILE"
   CUSTOM_PROFILE=1
@@ -1081,55 +1146,103 @@ fail_ambiguous_port() {
   exit 1
 }
 
-# Read account email & display name from a profile directory (.account overrides Chrome metadata)
+# Read account email & display name from a profile directory (.name and .account override Chrome metadata)
 read_profile_account() {
-  local d="$1" email="" who=""
-  if [ -s "$d/.account" ]; then
-    email="$(head -1 "$d/.account" | tr -d '[:space:]')"
-    who="(.account file)"
-    printf '%s\t%s\n' "${email:--}" "$who"
-    return 0
+  local d="$1" email="" who="" name_override="" acct_file_name="" has_account_file=0
+  local chrome_email="" chrome_who=""
+  if [ -s "$d/.name" ]; then
+    name_override="$(head -1 "$d/.name" | tr -d '\r' | tr '\t' ' ' | sed 's/^ *//; s/ *$//')"
   fi
-  if command -v jq >/dev/null 2>&1; then
-    if [ -f "$d/Local State" ]; then
-      IFS=$'\t' read -r email who < <(
-        jq -r '
-          (
-            if (.profile?.info_cache? | type) == "object" then
-              (.profile.info_cache["Default"] // (.profile.info_cache | to_entries | map(.value) | first) // {})
-            else
-              ([.. | objects | select((.user_name? // "") != "" or (.gaia_name? // "") != "")] | first // {})
-            end
-          ) | [(.user_name // ""), (.gaia_name // "")]
-            | map(if . == "" then "-" else . end) | @tsv
-        ' "$d/Local State" 2>/dev/null || true
-      )
-      # Empty fields travel as "-": a tab is IFS whitespace, so read would collapse an
-      # empty email and shift the display name into its place.
-      [ "$email" = "-" ] && email=""
-      [ "$who" = "-" ] && who=""
+  if [ -s "$d/.account" ]; then
+    has_account_file=1
+    email="$(head -1 "$d/.account" | tr -d '[:space:]')"
+    acct_file_name="$(sed -n '2p' "$d/.account" | tr -d '\r' | tr '\t' ' ' | sed 's/^ *//; s/ *$//')"
+  fi
+  if [ "$has_account_file" -eq 0 ]; then
+    if command -v jq >/dev/null 2>&1; then
+      if [ -f "$d/Local State" ]; then
+        IFS=$'\t' read -r chrome_email chrome_who < <(
+          jq -r '
+            (
+              if (.profile?.info_cache? | type) == "object" then
+                (.profile.info_cache["Default"] // (.profile.info_cache | to_entries | map(.value) | first) // {})
+              else
+                ([.. | objects | select((.user_name? // "") != "" or (.gaia_name? // "") != "")] | first // {})
+              end
+            ) | [(.user_name // ""), (.gaia_name // "")]
+              | map(if . == "" then "-" else . end) | @tsv
+          ' "$d/Local State" 2>/dev/null || true
+        )
+        # Empty fields travel as "-": a tab is IFS whitespace, so read would collapse an
+        # empty email and shift the display name into its place.
+        [ "$chrome_email" = "-" ] && chrome_email=""
+        [ "$chrome_who" = "-" ] && chrome_who=""
+      fi
+      if [ -z "$chrome_email" ] && [ -f "$d/Default/Preferences" ]; then
+        chrome_email="$(
+          jq -r '
+            [
+              (.account_info[]?.email? // empty),
+              (.email? // empty),
+              (.. | objects | .email? // empty)
+            ] | map(select(. != "")) | first // ""
+          ' "$d/Default/Preferences" 2>/dev/null || true
+        )"
+      fi
+    else
+      if [ -f "$d/Local State" ]; then
+        chrome_email="$(grep -o '"user_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Local State" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
+        chrome_who="$(grep -o '"gaia_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Local State" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
+      fi
+      if [ -z "$chrome_email" ] && [ -f "$d/Default/Preferences" ]; then
+        chrome_email="$(grep -o '"email"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Default/Preferences" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
+      fi
     fi
-    if [ -z "$email" ] && [ -f "$d/Default/Preferences" ]; then
-      email="$(
-        jq -r '
-          [
-            (.account_info[]?.email? // empty),
-            (.email? // empty),
-            (.. | objects | .email? // empty)
-          ] | map(select(. != "")) | first // ""
-        ' "$d/Default/Preferences" 2>/dev/null || true
-      )"
-    fi
+    email="$chrome_email"
+    who="${name_override:-$chrome_who}"
   else
-    if [ -f "$d/Local State" ]; then
-      email="$(grep -o '"user_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Local State" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
-      who="$(grep -o '"gaia_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Local State" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
-    fi
-    if [ -z "$email" ] && [ -f "$d/Default/Preferences" ]; then
-      email="$(grep -o '"email"[[:space:]]*:[[:space:]]*"[^"]*"' "$d/Default/Preferences" 2>/dev/null | grep -v '""$' | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true)"
-    fi
+    who="${name_override:-${acct_file_name:-(.account file)}}"
   fi
   printf '%s\t%s\n' "${email:--}" "${who:--}"
+}
+
+apply_profile_attributes() {
+  local dir="$1" label="${PROFILE_NAME:-$1}" old_line2=""
+  if [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+    if [ -s "$dir/.account" ]; then
+      old_line2="$(sed -n '2p' "$dir/.account" | tr -d '\r' | tr '\t' ' ' | sed 's/^ *//; s/ *$//')"
+    fi
+    if [ -n "$old_line2" ]; then
+      printf '%s\n%s\n' "$SET_ACCOUNT" "$old_line2" > "$dir/.account"
+    else
+      printf '%s\n' "$SET_ACCOUNT" > "$dir/.account"
+    fi
+    echo "✔ Updated account for '${label}': ${SET_ACCOUNT}"
+  fi
+  if [ "$SET_NAME_GIVEN" -eq 1 ]; then
+    printf '%s\n' "$SET_NAME" > "$dir/.name"
+    echo "✔ Updated name for '${label}': ${SET_NAME}"
+  fi
+}
+
+ensure_port_available() {
+  local p="$1" port_sessions other_dir prc=0
+  port_sessions="$(find_sessions_on_port "$p" || true)"
+  if [ -n "$port_sessions" ]; then
+    IFS=$'\t' read -r _ _ _ other_dir <<< "$(printf '%s\n' "$port_sessions" | head -1)"
+    echo "Error: port ${p} is unavailable (already in use by another profile: ${other_dir:-unknown})." >&2
+    return 1
+  fi
+  if is_port_listening "$p"; then
+    probe "$p" auto >/dev/null 2>&1 || prc=$?
+    if [ "$prc" -eq 0 ]; then
+      echo "Error: port ${p} is unavailable (already answering DevTools for another session)." >&2
+    else
+      echo "Error: port ${p} is unavailable (already in use by another process)." >&2
+    fi
+    return 1
+  fi
+  return 0
 }
 
 # Directories that may hold .chrome-debug-* profiles: $HOME, plus the Windows
@@ -1347,6 +1460,16 @@ if [ "$ACTION" != "list" ] && [ -n "$PROFILE_ARG" ] && [ "$PROFILE_IS_PATH" -eq 
   exit 1
 fi
 
+# --- Attribute Updates (without opening Chrome) -------------------------------
+if [ "$ACTION" = "launch" ] && [ "$SHOULD_OPEN" -eq 0 ]; then
+  if [ ! -d "$USER_DATA_DIR" ]; then
+    echo "Error: profile directory does not exist: ${USER_DATA_DIR}" >&2
+    exit 1
+  fi
+  apply_profile_attributes "$USER_DATA_DIR"
+  exit 0
+fi
+
 # --- Status Action ------------------------------------------------------------
 if [ "$ACTION" = "status" ]; then
   if [ "$CUSTOM_PROFILE" -eq 1 ]; then
@@ -1441,7 +1564,7 @@ if [ "$ACTION" = "list" ]; then
         if (email[i] == "-") {
           unknown_n++
           unknown_names = unknown_names " " name[i]
-          unknown_dirs[unknown_n] = dir[i]
+          unknown_hint[unknown_n] = (cnt[raw[i]] > 1) ? "-d \"" dir[i] "\"" : raw[i]
         } else {
           users[email[i]] = users[email[i]] " " name[i]
           n[email[i]]++
@@ -1460,7 +1583,7 @@ if [ "$ACTION" = "list" ]; then
       if (unknown_n > 0) {
         printf "\n? No account found for:%s (not signed in to Chrome). Label it with:\n", unknown_names
         for (k = 1; k <= unknown_n; k++) {
-          printf "    echo you@gmail.com > \"%s/.account\"\n", unknown_dirs[k]
+          printf "    chrome-debug %s --account you@gmail.com\n", unknown_hint[k]
         }
       }
     }'
@@ -1847,46 +1970,44 @@ if [ "$CUSTOM_PROFILE" -eq 1 ]; then
   if [ -n "$prof_sessions" ]; then
     IFS=$'\t' read -r s_host s_pid existing_port _ <<< "$(printf '%s\n' "$prof_sessions" | head -1)"
     if [ "$PORT_SPECIFIED" -eq 1 ] && [ "$existing_port" != "$PORT" ]; then
-      echo "Error: profile '${PROFILE_NAME}' (${USER_DATA_DIR}) is already running on port ${existing_port}, not port ${PORT}." >&2
-      exit 1
-    fi
-    rc=0; probe "$existing_port" "$s_host" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-      # Open tabs only in an endpoint whose listener is this profile's browser.
-      orc=0; endpoint_owned_by_profile "$existing_port" "$s_host" "$USER_DATA_DIR" || orc=$?
-      if [ "$orc" -eq 0 ]; then
-        PORT="$existing_port"
-        release_launch_lock
-        attach_to_running_session "$s_host" "$USER_DATA_DIR"
+      ensure_port_available "$PORT" || exit 1
+      echo "Switching profile '${PROFILE_NAME:-$USER_DATA_DIR}' from port ${existing_port} to port ${PORT}..."
+      while IFS=$'\t' read -r old_host _ old_port _; do
+        [ -n "$old_port" ] || continue
+        stop_session_on_port "$old_port" "$USER_DATA_DIR" "$old_host" || exit 1
+      done <<< "$prof_sessions"
+    else
+      rc=0; probe "$existing_port" "$s_host" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        # Open tabs only in an endpoint whose listener is this profile's browser.
+        orc=0; endpoint_owned_by_profile "$existing_port" "$s_host" "$USER_DATA_DIR" || orc=$?
+        if [ "$orc" -eq 0 ]; then
+          PORT="$existing_port"
+          if [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+            apply_profile_attributes "$USER_DATA_DIR"
+          fi
+          release_launch_lock
+          attach_to_running_session "$s_host" "$USER_DATA_DIR"
+        fi
+        if [ "$orc" -eq 2 ]; then
+          echo "Error: port ${existing_port} answers DevTools from another process, not the browser for profile '${PROFILE_NAME}' (${USER_DATA_DIR}, pid ${s_pid})." >&2
+        else
+          echo "Error: port ${existing_port} answers DevTools, but it could not be confirmed as the browser for profile '${PROFILE_NAME}' (${USER_DATA_DIR}, pid ${s_pid})." >&2
+        fi
+        echo "  No tabs were opened. Inspect with: chrome-debug --status" >&2
+        exit 1
       fi
-      if [ "$orc" -eq 2 ]; then
-        echo "Error: port ${existing_port} answers DevTools from another process, not the browser for profile '${PROFILE_NAME}' (${USER_DATA_DIR}, pid ${s_pid})." >&2
-      else
-        echo "Error: port ${existing_port} answers DevTools, but it could not be confirmed as the browser for profile '${PROFILE_NAME}' (${USER_DATA_DIR}, pid ${s_pid})." >&2
-      fi
-      echo "  No tabs were opened. Inspect with: chrome-debug --status" >&2
+      echo "Error: Chrome process (pid ${s_pid}) is already running for profile '${PROFILE_NAME}' (${USER_DATA_DIR}) on port ${existing_port}, but DevTools is not answering." >&2
       exit 1
     fi
-    echo "Error: Chrome process (pid ${s_pid}) is already running for profile '${PROFILE_NAME}' (${USER_DATA_DIR}) on port ${existing_port}, but DevTools is not answering." >&2
-    exit 1
-  fi
-
-  if [ "$PORT_SPECIFIED" -eq 1 ]; then
-    port_sessions="$(find_sessions_on_port "$PORT" || true)"
-    if [ -n "$port_sessions" ]; then
-      IFS=$'\t' read -r _ _ _ other_dir <<< "$(printf '%s\n' "$port_sessions" | head -1)"
-      echo "Error: port ${PORT} is already in use by another profile (${other_dir:-unknown}), not ${USER_DATA_DIR}." >&2
-      exit 1
-    fi
-    rc=0; probe "$PORT" auto || rc=$?
-    if [ "$rc" -eq 0 ]; then
-      echo "Error: port ${PORT} is already answering DevTools for another session, not ${USER_DATA_DIR}." >&2
-      exit 1
-    elif [ "$rc" -eq 2 ]; then
-      port_conflict
-    fi
+  elif [ "$PORT_SPECIFIED" -eq 1 ]; then
+    ensure_port_available "$PORT" || exit 1
   else
     PORT="$(find_next_free_port "$DEFAULT_PORT")"
+  fi
+  if [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ]; then
+    mkdir -p "$USER_DATA_DIR"
+    apply_profile_attributes "$USER_DATA_DIR"
   fi
 else
   port_sessions="$(find_sessions_on_port "$PORT" || true)"
