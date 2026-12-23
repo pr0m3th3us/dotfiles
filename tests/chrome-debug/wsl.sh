@@ -133,11 +133,18 @@ for name in $listed; do
   check "'$name' launches its Windows folder" launched_win "$name"
 done
 
+run_cd -- --v2 personal
+check "v2 suggests start for a Windows profile" has 'Did you mean "cdebug start personal"?'
+
 echo "two roots"
 new_homes linux:onlylinux win:personal
 run_cd -- --status onlylinux
 check "a folder only in the Linux home is selected there" has "($H/.chrome-debug-onlylinux)"
+run_cd -- --v2 onlylinux
+check "v2 suggests start for a bare name" has 'Did you mean "cdebug start onlylinux"?'
 new_homes linux:both win:both
+run_cd -- --v2 status both
+check "ambiguous status suggests the v2 directory selector" has 'cdebug status --dir <path>'
 run_cd -- both
 check "the same name in both roots is refused as ambiguous" has "is ambiguous"
 check "an ambiguous name starts no browser" no_launch

@@ -221,6 +221,24 @@ canonical_path() {
   printf '%s\n' "${out:-/}"
 }
 
+WIN_USERPROFILE_RESOLVED=0
+WIN_USERPROFILE_WIN=""
+WIN_USERPROFILE_WSL=""
+
+resolve_win_userprofile() {
+  [ "$WIN_USERPROFILE_RESOLVED" -eq 1 ] && return 0
+  WIN_USERPROFILE_RESOLVED=1
+  if is_wsl && command -v cmd.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
+    WIN_USERPROFILE_WIN="$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %USERPROFILE%' </dev/null 2>/dev/null | tr -d '\r')" || true
+    if [ -n "$WIN_USERPROFILE_WIN" ] && [[ "$WIN_USERPROFILE_WIN" != *"%"* ]]; then
+      WIN_USERPROFILE_WSL="$(wslpath -u "$WIN_USERPROFILE_WIN" 2>/dev/null || true)"
+      [ -n "$WIN_USERPROFILE_WSL" ] && WIN_USERPROFILE_WSL="$(canonical_path "$WIN_USERPROFILE_WSL")"
+    else
+      WIN_USERPROFILE_WIN=""
+    fi
+  fi
+}
+
 # --- Parse arguments ----------------------------------------------------------
 # Bare words are only collected here. Which one is the profile depends on the action
 # and which folders exist, so that is decided below once the lookup functions exist.
@@ -239,6 +257,184 @@ set_action() {
   ACTION="$new_action"
   ACTION_EXPLICIT="$label"
 }
+
+# cdebug v2 has a command in the first position. It sets the same launch state
+# as the legacy parser, without guessing which operands are profiles or URLs.
+v2_error() {
+  printf 'cdebug: %s\nTry "cdebug help%s".\n' "$1" "${V2_COMMAND:+ $V2_COMMAND}" >&2
+  exit 2
+}
+
+v2_valid_name() {
+  local LC_ALL=C
+  case "$1" in
+    ''|.*|-*|*[!A-Za-z0-9_@.,+-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Format a selector that the user can paste into a shell command.
+v2_target() {
+  if [ "$PROFILE_IS_PATH" -eq 1 ]; then printf '%s' '--dir '; fi
+  printf '%q' "$PROFILE_ARG"
+}
+
+cli_hint() {
+  if [ -n "$V2_COMMAND" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi
+}
+
+v2_help() {
+  case "$1" in
+    '')
+      cat <<'EOF'
+cdebug v2 — start and manage Chrome debug profiles
+
+  cdebug                          Start or focus your default profile
+  cdebug start work               Start work, or offer to create it
+  cdebug start work --url https://example.com
+
+Commands
+  start [PROFILE]   Start Chrome or focus a running session (alias: open)
+  list              List profiles, accounts, ports and running state
+  status [PROFILE]  Show the session and tabs for one profile
+  stop [PROFILE]    Stop the session for one profile
+  set PROFILE       Set the display name or account label (alias: update)
+  help [COMMAND]    Show usage and examples for a command
+
+[PROFILE] defaults to CDEBUG_DEFAULT_PROFILE, or kalpchitra.
+Start options also work directly: cdebug --url https://example.com
+Run cdebug COMMAND --help for options, or cdebug --version for the version.
+EOF
+      ;;
+    start|open)
+      cat <<'EOF'
+Usage: cdebug start [PROFILE | --dir PATH] [--url URL ...] [--port PORT] [--headless] [--create]
+Alias: cdebug open
+
+Start or focus a profile. Omit PROFILE to use your default.
+Names use letters, digits, and _ @ . , + - and cannot start with a dot or dash.
+If the profile is missing, answer yes in a terminal within 60 seconds to create it.
+The first window opens Chrome sign-in settings, even with --headless.
+An explicit no cancels successfully. Timeout, EOF, or any other answer exits 1.
+Without a terminal, a missing profile exits 1 immediately unless --create is given.
+
+  --create     Create the profile if missing without prompting.
+  --url URL    Open a page. Repeat the option for each additional page.
+  --dir PATH   Use a custom profile directory in place of a profile name.
+  --port PORT  Use this port. A running profile may restart to switch ports.
+  --headless   Start an existing profile without a visible window.
+
+Example: cdebug open work.prod --url https://example.com --url about:blank
+EOF
+      ;;
+    status|stop)
+      printf 'Usage: cdebug %s [PROFILE | --dir PATH] [--port PORT]\n\n' "$1"
+      if [ "$1" = status ]; then
+        echo 'Show the selected session and its open tabs.'
+      else
+        echo 'Stop the selected session.'
+      fi
+      printf 'Omit PROFILE to use your default. --port also checks the selected profile.\n\nExample: cdebug %s work\n' "$1"
+      ;;
+    list)
+      printf 'Usage: cdebug list\n\nList known profiles with their account, display name, port and running state.\n'
+      ;;
+    set|update)
+      cat <<'EOF'
+Usage: cdebug set PROFILE [--name LABEL] [--account EMAIL]
+Alias: cdebug update
+
+Give an existing profile (or --dir PATH) and at least one field.
+Changes the labels shown by cdebug list. Chrome stays in its current state.
+Example: cdebug set work --name "Work browser" --account me@example.com
+EOF
+      ;;
+    help) echo 'Usage: cdebug help [COMMAND]' ;;
+    *) V2_COMMAND=''; v2_error "unknown help topic '$1'" ;;
+  esac
+  exit 0
+}
+
+parse_v2() {
+  local unknown
+  V2_COMMAND="${1-start}"
+  [ "$#" -eq 0 ] || shift
+  case "$V2_COMMAND" in
+    help|-h|--help)
+      V2_COMMAND=help
+      [ "$#" -le 1 ] || v2_error 'help takes at most one command'
+      v2_help "${1-}" ;;
+    --version)
+      [ "$#" -eq 0 ] || v2_error '--version takes no arguments'
+      echo 'cdebug 2.0.0'; exit 0 ;;
+    start|open) V2_COMMAND=start ;;
+    set|update) V2_COMMAND=set ;;
+    status|stop|list) ACTION="$V2_COMMAND" ;;
+    -*) set -- "$V2_COMMAND" "$@"; V2_COMMAND=start ;;
+    *)
+      unknown="$V2_COMMAND"
+      V2_COMMAND=''
+      if v2_valid_name "$unknown"; then
+        resolve_win_userprofile
+        if profile_folder_exists "$(normalize_profile "$unknown")"; then
+          v2_error "unknown command '$unknown'. Did you mean \"cdebug start $unknown\"?"
+        fi
+      fi
+      v2_error "unknown command '$unknown'" ;;
+  esac
+  if [ "$#" -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
+    v2_help "$V2_COMMAND"
+  fi
+  if [ "$V2_COMMAND" = list ]; then
+    [ "$#" -eq 0 ] || v2_error 'list takes no arguments'
+    return 0
+  fi
+  while [ "$#" -gt 0 ]; do
+    case "$V2_COMMAND/$1" in
+      start/--headless) HEADLESS=1; shift; continue ;;
+      start/--create) NEW_PROFILE=1; shift; continue ;;
+    esac
+    if [[ "$1" != -* ]]; then
+      [ -z "$PROFILE_ARG" ] || v2_error 'choose one profile name or directory'
+      v2_valid_name "$1" || v2_error 'invalid profile name (use --dir PATH for a directory or --url URL for a page)'
+      PROFILE_ARG="$1"
+      shift
+      continue
+    fi
+    case "$V2_COMMAND/$1" in
+      */--dir|start/--url|start/--port|status/--port|stop/--port|set/--name|set/--account) ;;
+      *) v2_error "unexpected argument '$1'" ;;
+    esac
+    [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != -* ]] || v2_error "$1 needs a value"
+    case "$1" in
+      --dir)
+        [ -z "$PROFILE_ARG" ] || v2_error 'choose one profile name or directory'
+        PROFILE_ARG="$(canonical_path "$2")" ;;
+      --url) TARGET_URLS+=("$2") ;;
+      --port) PORT="$2"; PORT_SPECIFIED=1 ;;
+      --name) SET_NAME="$2"; SET_NAME_GIVEN=1 ;;
+      --account) SET_ACCOUNT="$2"; SET_ACCOUNT_GIVEN=1 ;;
+    esac
+    shift 2
+  done
+  if [ "$V2_COMMAND" = set ]; then
+    [ -n "$PROFILE_ARG" ] || v2_error 'set requires a profile'
+    [ "$SET_NAME_GIVEN" -eq 1 ] || [ "$SET_ACCOUNT_GIVEN" -eq 1 ] || v2_error 'supply --name or --account'
+  fi
+  if [ -z "$PROFILE_ARG" ]; then
+    PROFILE_ARG="${CHROME_DEBUG_DEFAULT_PROFILE:-${CDEBUG_DEFAULT_PROFILE:-kalpchitra}}"
+    v2_valid_name "$PROFILE_ARG" || v2_error 'invalid default profile name (use --dir PATH for a directory)'
+  fi
+  CUSTOM_PROFILE=1
+  PROFILE_FLAG_SET=1
+}
+
+V2_COMMAND=''
+if [ "${1-}" = --v2 ]; then
+  shift
+  parse_v2 "$@"
+  set --
+fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -414,24 +610,6 @@ find_chrome() {
   return 1
 }
 
-WIN_USERPROFILE_RESOLVED=0
-WIN_USERPROFILE_WIN=""
-WIN_USERPROFILE_WSL=""
-
-resolve_win_userprofile() {
-  [ "$WIN_USERPROFILE_RESOLVED" -eq 1 ] && return 0
-  WIN_USERPROFILE_RESOLVED=1
-  if is_wsl && command -v cmd.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
-    WIN_USERPROFILE_WIN="$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %USERPROFILE%' </dev/null 2>/dev/null | tr -d '\r')" || true
-    if [ -n "$WIN_USERPROFILE_WIN" ] && [[ "$WIN_USERPROFILE_WIN" != *"%"* ]]; then
-      WIN_USERPROFILE_WSL="$(wslpath -u "$WIN_USERPROFILE_WIN" 2>/dev/null || true)"
-      [ -n "$WIN_USERPROFILE_WSL" ] && WIN_USERPROFILE_WSL="$(canonical_path "$WIN_USERPROFILE_WSL")"
-    else
-      WIN_USERPROFILE_WIN=""
-    fi
-  fi
-}
-
 CHROME_BIN="$(find_chrome || true)"
 
 default_profile_root() {
@@ -573,6 +751,9 @@ if [ -n "$PROFILE_ARG" ]; then
     PROFILE_IS_PATH=1
   fi
   PROFILE_NAME="$(normalize_profile "$PROFILE_ARG")"
+  if [ -n "$V2_COMMAND" ] && [ -z "$PROFILE_NAME" ]; then
+    v2_error 'profile name is empty after resolving its email shorthand'
+  fi
   if [ "$PROFILE_IS_PATH" -eq 1 ]; then
     USER_DATA_DIR="$(canonical_path "$PROFILE_ARG")"
   else
@@ -586,7 +767,7 @@ if [ -n "$PROFILE_ARG" ]; then
         echo "Error: profile name '${PROFILE_NAME}' is ambiguous (exists under both roots):" >&2
         echo "  $win_prof" >&2
         echo "  $home_prof" >&2
-        echo "Specify an explicit directory: chrome-debug -d <path>" >&2
+        echo "Specify an explicit directory: $(cli_hint 'chrome-debug -d <path>' "cdebug $V2_COMMAND --dir <path>")" >&2
         exit 1
       elif [ -d "$home_prof" ]; then
         USER_DATA_DIR="$home_prof"
@@ -754,7 +935,7 @@ probe() {
 
 port_conflict() {
   echo "Error: port ${PORT} is in use by something that is not Chrome DevTools." >&2
-  echo "  Pick another port: chrome-debug -p <port>" >&2
+  echo "  Pick another port: $(cli_hint 'chrome-debug -p <port>' "cdebug start $(v2_target) --port <port>")" >&2
   exit 1
 }
 
@@ -1142,7 +1323,7 @@ fail_ambiguous_port() {
     [ -z "$sp" ] && continue
     echo "  [${h}] pid=${pid} port=${sp} profile=${dir:-<default>}" >&2
   done <<< "$sessions"
-  echo "Specify a profile directory: chrome-debug -d <path>" >&2
+  echo "Specify a profile directory: $(cli_hint 'chrome-debug -d <path>' "cdebug $V2_COMMAND --dir <path>")" >&2
   exit 1
 }
 
@@ -1386,6 +1567,7 @@ print_session_status() {
       [ "$host" != "auto" ] && echo "  Host:      ${host}"
     else
       echo "○ No Chrome debug session active on port ${p}"
+      [ -n "$custom_dir" ] && echo "  Profile:   ${custom_dir}"
     fi
     return 1
   fi
@@ -1431,6 +1613,42 @@ print_session_status() {
 }
 
 # --- New profiles only on request ---------------------------------------------
+# Prompt before taking the launch lock so other profiles can still start.
+if [ -n "$V2_COMMAND" ] && [ "$ACTION" != list ] && [ ! -d "$USER_DATA_DIR" ]; then
+  if [ "$V2_COMMAND" != start ]; then
+    printf "cdebug: profile '%s' does not exist (%s).\n" "$PROFILE_ARG" "$USER_DATA_DIR" >&2
+    exit 1
+  fi
+  if [ -e "$USER_DATA_DIR" ] || [ -L "$USER_DATA_DIR" ]; then
+    printf 'cdebug: expected a profile directory at %s.\n' "$USER_DATA_DIR" >&2
+    exit 1
+  fi
+  if [ "$NEW_PROFILE" -eq 0 ]; then
+    printf "Warning: profile '%s' does not exist (%s).\n" "$PROFILE_ARG" "$USER_DATA_DIR" >&2
+    if [ ! -t 0 ]; then
+      printf 'Run cdebug start %s in a terminal, or add --create to create it without prompting.\n' "$(v2_target)" >&2
+      exit 1
+    fi
+    printf 'Create it and open Chrome for sign-in? [yes/no] (60 seconds) ' >&2
+    prompt_start=$SECONDS
+    if IFS= read -r -t 60 answer; then
+      case "$answer" in
+        [Yy]|[Yy][Ee][Ss]) NEW_PROFILE=1 ;;
+        [Nn]|[Nn][Oo]) echo 'Cancelled. No profile created.' >&2; exit 0 ;;
+        *) echo 'Expected yes or no. No profile created.' >&2; exit 1 ;;
+      esac
+    else
+      read_status=$?
+      if [ "$read_status" -gt 128 ] || [ "$((SECONDS - prompt_start))" -ge 60 ]; then
+        printf '\nNo response within 60 seconds. No profile created.\n' >&2
+      else
+        printf '\nNo response. No profile created.\n' >&2
+      fi
+      exit 1
+    fi
+  fi
+fi
+
 # A name creates a profile only with --new: a mistyped or re-aliased name must not
 # create, inspect or stop a profile whose folder does not exist. Explicit paths are taken as given.
 if [ "$ACTION" != "list" ] && [ -n "$PROFILE_ARG" ] && [ "$PROFILE_IS_PATH" -eq 0 ] \
@@ -1549,7 +1767,7 @@ if [ "$ACTION" = "list" ]; then
     echo "No debug profiles found (looked in $(default_profile_root)/.chrome-debug-*)."
     exit 0
   fi
-  printf '%s\n' "$rows" | sort -t$'\t' -k1,1 -k5,5 | awk -F'\t' -v def_port="$DEFAULT_PORT" '
+  printf '%s\n' "$rows" | sort -t$'\t' -k1,1 -k5,5 | awk -F'\t' -v def_port="$DEFAULT_PORT" -v v2="$V2_COMMAND" '
     {
       raw[NR] = $1; email[NR] = $2; who[NR] = $3; port[NR] = $4; dir[NR] = $5
       cnt[$1]++
@@ -1564,7 +1782,13 @@ if [ "$ACTION" = "list" ]; then
         if (email[i] == "-") {
           unknown_n++
           unknown_names = unknown_names " " name[i]
-          unknown_hint[unknown_n] = (cnt[raw[i]] > 1) ? "-d \"" dir[i] "\"" : raw[i]
+          if (v2 && (cnt[raw[i]] > 1 || raw[i] !~ /^[A-Za-z0-9_@,+][A-Za-z0-9_@.,+-]*$/)) {
+            path = dir[i]
+            gsub(/\047/, "\047\\\047\047", path)
+            unknown_hint[unknown_n] = "--dir \047" path "\047"
+          } else {
+            unknown_hint[unknown_n] = (cnt[raw[i]] > 1) ? "-d \"" dir[i] "\"" : raw[i]
+          }
         } else {
           users[email[i]] = users[email[i]] " " name[i]
           n[email[i]]++
@@ -1583,7 +1807,7 @@ if [ "$ACTION" = "list" ]; then
       if (unknown_n > 0) {
         printf "\n? No account found for:%s (not signed in to Chrome). Label it with:\n", unknown_names
         for (k = 1; k <= unknown_n; k++) {
-          printf "    chrome-debug %s --account you@gmail.com\n", unknown_hint[k]
+          printf "    %s %s --account you@gmail.com\n", (v2 ? "cdebug set" : "chrome-debug"), unknown_hint[k]
         }
       }
     }'
@@ -1952,7 +2176,9 @@ attach_to_running_session() {
     echo "  Brought its window forward."
   fi
   echo "  DevTools: http://127.0.0.1:${PORT}"
-  if [ -n "$PROFILE_NAME" ]; then
+  if [ "$V2_COMMAND" = start ]; then
+    echo '  To open another page, repeat the start command with --url URL.'
+  elif [ -n "$PROFILE_NAME" ]; then
     echo "  To open a page: chrome-debug ${PROFILE_NAME} <url>"
   else
     echo "  To open a page: chrome-debug <url>"
@@ -1994,7 +2220,7 @@ if [ "$CUSTOM_PROFILE" -eq 1 ]; then
         else
           echo "Error: port ${existing_port} answers DevTools, but it could not be confirmed as the browser for profile '${PROFILE_NAME}' (${USER_DATA_DIR}, pid ${s_pid})." >&2
         fi
-        echo "  No tabs were opened. Inspect with: chrome-debug --status" >&2
+        echo "  No tabs were opened. Inspect with: $(cli_hint 'chrome-debug --status' "cdebug status $(v2_target)")" >&2
         exit 1
       fi
       echo "Error: Chrome process (pid ${s_pid}) is already running for profile '${PROFILE_NAME}' (${USER_DATA_DIR}) on port ${existing_port}, but DevTools is not answering." >&2
@@ -2070,6 +2296,13 @@ CHROME_ARGS=(
   "--no-first-run"
   "--no-default-browser-check"
 )
+
+if [ "$V2_COMMAND" = start ] && [ ! -d "$USER_DATA_DIR" ]; then
+  [ "$NEW_PROFILE" -eq 1 ] || { echo 'Profile disappeared before launch. Run cdebug start again.' >&2; exit 1; }
+  echo 'Choose "Sign in to Chrome" in the new browser window.'
+  HEADLESS=0
+  TARGET_URLS=("chrome://settings/people" ${TARGET_URLS[@]+"${TARGET_URLS[@]}"})
+fi
 
 if [ "$HEADLESS" -eq 1 ]; then
   CHROME_ARGS+=("--headless=new")
@@ -2189,11 +2422,11 @@ elif [ -n "$CHROME_PID" ] && pid_is_alive "$CHROME_PID"; then
   kill "$CHROME_PID" 2>/dev/null || cleanup_failed=1
 fi
 if [ "$cleanup_failed" -eq 1 ]; then
-  echo "  Note: failed Chrome process may still be running; inspect with 'chrome-debug --status'." >&2
+  echo "  Note: failed Chrome process may still be running; inspect with $(cli_hint "'chrome-debug --status'" "cdebug status $(v2_target)")." >&2
 fi
 
 if is_wsl && [ "$LAUNCH_HOST" = "windows" ] && [ "$OWNER_MISMATCH" -eq 0 ] && [ "$UNCONFIRMED" -eq 0 ]; then
-  echo "  Note: Windows Chrome did not expose a DevTools listener on port ${PORT}; try another port with -p <port>." >&2
+  echo "  Note: Windows Chrome did not expose a DevTools listener on port ${PORT}; try another port with $(cli_hint '-p <port>' '--port <port>')." >&2
 fi
 
 release_launch_lock

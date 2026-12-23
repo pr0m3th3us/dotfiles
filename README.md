@@ -128,9 +128,38 @@ The installer also links `agents/claude/<name>.md` and `agents/agy/<name>.md` fr
 
 Pramit's user-level rules live in kno-hub (private), not here: this repo is public. On a machine where kno-hub is cloned, `install.sh` links `kno-hub/agent-config/global-instructions.md` as `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, for each agent that is installed (set `KNO_HUB_GLOBAL_FILE` to change the source). An existing file of the same name is marked `!` and moved to the backup folder. agy has no user-level instruction file wired in yet.
 
-### `chrome-debug` (alias `cdebug`)
+### `cdebug` v2
 
-Starts Chrome with remote debugging (defaults to port 9222) and an isolated profile, or attaches to the session already running and opens the given URLs in it (with no URL, brings its window forward and exits non-zero if it cannot; `open` and `--open` are accepted and mean the same, and a profile folder named `open` is still selected by `open` on its own). Supports named profiles (e.g. `chrome-debug kalpchitra`, `chrome-debug dsn`), automatic port allocation for concurrent profiles (assigns next free port >= 9222), `--port <port>` (if the profile is already running on another port, checks that `<port>` is free, stops the current instance and reopens on `<port>`; refuses if unavailable), `--name <label>` and `--account <email>` (set the display name in `.name` and account label in `.account` without opening Chrome; combine with `--open` or `--port` to apply and open, and a legacy second line in `.account` is still read as a fallback), `--status [profile]` (lists active sessions and open tabs), `--stop [profile]` and `--list` (existing profiles, the Google account each is signed in to, running or not, with a warning when two profiles share an account). Profiles are stored under `~/.chrome-debug-<profile>` on macOS/Linux and `%USERPROFILE%\.chrome-debug-<profile>` when using Windows Chrome on WSL (reusing an existing `~/.chrome-debug-<profile>` if present; pass `-d <path>` if both exist). A folder with exactly the typed name wins over an alias, over the email shorthand (`user@example.com` for `user`) and over reading a dotted word as a URL. A name with no folder yet is refused unless `--new` is given; an explicit directory path is created as given. Aliases: `cdebug`, `cdebug-kalpchitra` and `cdebug-dsn`; bare `cdebug` opens `kalpchitra` unless the machine sets `CDEBUG_DEFAULT_PROFILE` in `~/.zshrc.local`. Works on macOS, Linux and WSL (uses Windows Chrome there). Under WSL2 NAT networking Windows Chrome is reachable from Windows only; for WSL-side tools set `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`. Chrome and `ss` (`iproute2` on Linux/WSL) are optional dependencies in `deps.list`.
+`cdebug` starts or focuses your default Chrome debug profile. Set `CDEBUG_DEFAULT_PROFILE`
+in `~/.zshrc.local` to choose the default (otherwise `kalpchitra`). An optional
+`[PROFILE]` always uses this default when omitted, including with `--port`.
+
+| Command | Action |
+| --- | --- |
+| `cdebug start [PROFILE]` or `cdebug open [PROFILE]` | Start or focus the profile. Repeat `--url URL` to open specific pages. |
+| `cdebug list` | Show all known profiles and their running state. |
+| `cdebug status [PROFILE]` | Show the profile’s session and tabs. |
+| `cdebug stop [PROFILE]` | Stop the profile’s session. |
+| `cdebug set PROFILE` or `cdebug update PROFILE` | Update `--name LABEL`, `--account EMAIL`, or both without starting Chrome. |
+| `cdebug help [COMMAND]` | Show the overview or examples and options for one command. |
+
+In a terminal, enter `yes` or `y` within 60 seconds to create a missing profile and
+open Chrome for sign-in. An explicit `no` or `n` cancels with exit 0. A timeout, closed
+input, or invalid answer exits 1. Without a terminal, a missing profile fails immediately.
+Scripts can use `chrome-debug --v2 start work --create` to create it without prompting.
+Existing profiles open without a prompt. Use `--dir PATH` for a custom directory.
+
+Start options also work on their own. For example, `cdebug --url https://example.com`
+opens a page in your default profile. The shortcuts `cdebug-kalpchitra` and `cdebug-dsn`
+start their respective profiles.
+
+The zsh alias selects `chrome-debug --v2`. Scripts can use that executable and flag directly.
+Use `cdebug --version` to check the active interface. In an already-open zsh session,
+run `source ~/.zsh/40-aliases.zsh` to pick up the updated alias.
+
+### `chrome-debug` legacy interface
+
+Starts Chrome with remote debugging (defaults to port 9222) and an isolated profile, or attaches to the session already running and opens the given URLs in it (with no URL, brings its window forward and exits non-zero if it cannot; `open` and `--open` are accepted and mean the same, and a profile folder named `open` is still selected by `open` on its own). Supports named profiles (e.g. `chrome-debug kalpchitra`, `chrome-debug dsn`), automatic port allocation for concurrent profiles (assigns next free port >= 9222), `--port <port>` (if the profile is already running on another port, checks that `<port>` is free, stops the current instance and reopens on `<port>`; refuses if unavailable), `--name <label>` and `--account <email>` (set the display name in `.name` and account label in `.account` without opening Chrome; combine with `--open` or `--port` to apply and open, and a legacy second line in `.account` is still read as a fallback), `--status [profile]` (lists active sessions and open tabs), `--stop [profile]` and `--list` (existing profiles, the Google account each is signed in to, running or not, with a warning when two profiles share an account). Profiles are stored under `~/.chrome-debug-<profile>` on macOS/Linux and `%USERPROFILE%\.chrome-debug-<profile>` when using Windows Chrome on WSL (reusing an existing `~/.chrome-debug-<profile>` if present; pass `-d <path>` if both exist). A folder with exactly the typed name wins over an alias, over the email shorthand (`user@example.com` for `user`) and over reading a dotted word as a URL. A name with no folder yet is refused unless `--new` is given; an explicit directory path is created as given. Works on macOS, Linux and WSL (uses Windows Chrome there). Under WSL2 NAT networking Windows Chrome is reachable from Windows only; for WSL-side tools set `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`. Chrome and `ss` (`iproute2` on Linux/WSL) are optional dependencies in `deps.list`.
 
 A session counts as a profile's only when the process listening on its port is that profile's browser: `--status`, `--list` and attaching to a running profile check the listener's PID (`/proc` on Linux, `Get-NetTCPConnection` for Windows Chrome, `lsof` on macOS) and refuse to show tabs or open one otherwise. `--stop` signals only processes whose real executable is Chrome or Chromium. Launches are serialized per user through a lock in `$TMPDIR`; one that cannot get the lock within 40 seconds (`CHROME_DEBUG_LOCK_WAIT`) exits without starting anything. Set `CHROME_DEBUG_CHROME` to use a specific browser binary, for example Linux Chromium under WSL. After changing the launcher run `tests/chrome-debug/profiles.sh` (names, profile creation and the alias; macOS, Linux or WSL) `tests/chrome-debug/wsl.sh` (the WSL paths against a simulated Windows; Linux or WSL) and `tests/chrome-debug/run.sh`, which drives the real script against a stand-in browser on Linux or WSL (about 30 seconds; needs `python3`).
 

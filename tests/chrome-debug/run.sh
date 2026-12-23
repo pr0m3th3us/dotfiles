@@ -167,6 +167,11 @@ for verb in "" open --open; do
   check "attach ${verb:-with no argument} says so" has "Brought its window forward."
 done
 : > "$T/profW/fake-requests.log"
+run_cd -- --v2 open --dir "$T/profW"
+check "v2 attaches to the running profile" [ "$RC" -eq 0 ]
+check "v2 attach teaches the v2 URL option" has 'with --url URL'
+check "v2 attach activates the tab" log_has "$T/profW/fake-requests.log" "GET /json/activate/1"
+: > "$T/profW/fake-requests.log"
 run_cd -- -d "$T/profW" https://example.com
 check "attach with a URL opens it" log_has "$T/profW/fake-requests.log" "NEW https://example.com"
 check "attach with a URL does not also activate" bash -c '! grep -q "/json/activate" "$1"' _ "$T/profW/fake-requests.log"

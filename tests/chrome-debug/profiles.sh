@@ -268,11 +268,81 @@ check "help names the override variable" has "CDEBUG_DEFAULT_PROFILE if set"
 run_cd CDEBUG_DEFAULT_PROFILE=zzz -- --help
 check "help does not expand it" lacks "zzz"
 
+echo "cdebug v2"
+new_home work.prod open
+run_cd -- --v2 help open
+help_open="$OUT"
+run_cd -- --v2 start --help
+check "command help matches alias help" [ "$OUT" = "$help_open" ]
+check "start help explains the deadline" has '60 seconds'
+run_cd -- --v2 --version
+check "v2 reports its version" has '2.0.0'
+run_cd -- --v2 new work
+check "new is not a command" [ "$RC" -eq 2 ]
+run_cd -- --v2 help bogus
+check "unknown help topic points to top-level help" has 'Try "cdebug help".'
+run_cd -- --v2 work.prod
+check "bare existing name suggests start" has 'Did you mean "cdebug start work.prod"?'
+check "bare name still needs a command" [ "$RC" -eq 2 ]
+run_cd -- --v2 list
+check "list teaches the v2 account command" has 'cdebug set work.prod --account'
+for invalid in .. ..x 'we ird' .hidden; do
+  run_cd -- --v2 start "$invalid"
+  check "invalid profile '$invalid' exits with usage error" [ "$RC" -eq 2 ]
+  check "invalid profile '$invalid' points to --dir" has '--dir PATH'
+  check "invalid profile '$invalid' skips the browser" no_launch
+done
+run_cd CDEBUG_DEFAULT_PROFILE=..x -- --v2
+check "default name gets the same validation" [ "$RC" -eq 2 ]
+run_cd -- --v2 update work.prod --name "Work Browser" --account work@example.com
+check "update sets the name" grep -qxF 'Work Browser' "$H/.chrome-debug-work.prod/.name"
+check "update sets the account" grep -qxF 'work@example.com' "$H/.chrome-debug-work.prod/.account"
+check "update leaves the browser closed" no_launch
+run_cd CHROME_DEBUG_DEFAULT_PROFILE=open -- --v2 status --port 9333
+check "status with just a port selects the default profile" has "$H/.chrome-debug-open"
+run_cd -- --v2 set --name Oops
+check "set needs an explicit profile" [ "$RC" -eq 2 ]
+run_cd -- --v2 open open --url about:blank </dev/null
+check "open treats a verb-shaped profile as a name" launched open
+check "open passes the requested URL" grep -qxF 'about:blank' "$T/launched"
+check "existing profile skips sign-in settings" bash -c '! grep -qF "chrome://settings/people" "$1"' _ "$T/launched"
+new_home
+run_cd -- --v2 open missing.prod <<< yes
+check "a piped yes cannot create a missing profile" [ "$RC" -eq 1 ]
+check "missing profile gives a terminal command" has 'cdebug start missing.prod in a terminal'
+check "noninteractive hint documents --create" has '--create'
+check "noninteractive input gets no timed prompt" lacks '60 seconds'
+check "noninteractive input creates nothing" absent missing.prod
+check "noninteractive input starts no browser" no_launch
+run_cd -- --v2 start absent </dev/null
+check "closed input fails immediately" [ "$RC" -eq 1 ]
+check "closed input creates nothing" absent absent
+run_cd -- --v2 stop absent <<< yes
+check "stop on a missing profile fails without prompting" [ "$RC" -ne 0 ]
+check "stop cannot create a missing profile" absent absent
+run_cd -- --v2 open --create fresh.prod --url about:blank --headless </dev/null
+check "--create creates the dotted profile" exists fresh.prod
+check "--create starts the requested profile" launched fresh.prod
+check "new browser opens the Chrome sign-in settings" grep -qxF 'chrome://settings/people' "$T/launched"
+check "new browser includes the requested page" grep -qxF 'about:blank' "$T/launched"
+check "first sign-in is visible" bash -c '! grep -qxF -- "--headless=new" "$1"' _ "$T/launched"
+new_home
+run_cd CDEBUG_DEFAULT_PROFILE=work -- --v2 <<< no
+check "bare cdebug names its missing configured default" has "profile 'work' does not exist"
+check "missing default stays absent" absent work
+new_home work
+run_cd CDEBUG_DEFAULT_PROFILE=work -- --v2 --url about:blank --port 9433
+check "leading start options use the default profile" launched work
+check "leading start options keep the URL" grep -qxF 'about:blank' "$T/launched"
+check "leading start options keep the port" grep -qxF -- '--remote-debugging-port=9433' "$T/launched"
+run_cd -- --v2 status work --create
+check "--create is a start option only" [ "$RC" -eq 2 ]
+
 # --- The cdebug alias takes a per-machine default ------------------------------
 echo "alias"
 if command -v zsh >/dev/null 2>&1; then
   mkdir -p "$T/fakebin"
-  printf '#!/bin/sh\nprintf "default=%%s\\n" "$CHROME_DEBUG_DEFAULT_PROFILE"\n' > "$T/fakebin/chrome-debug"
+  printf '#!/bin/sh\nprintf "default=%%s first=%%s\\n" "$CHROME_DEBUG_DEFAULT_PROFILE" "$1"\n' > "$T/fakebin/chrome-debug"
   chmod +x "$T/fakebin/chrome-debug"
   alias_run() {  # alias_run [setup line]
     OUT="$(env -i PATH="$T/fakebin:$TPATH" zsh -f -c "source '$REPO/common/.zsh/40-aliases.zsh' 2>/dev/null
@@ -281,6 +351,7 @@ eval cdebug" 2>&1)"
   }
   alias_run ""
   check "cdebug defaults to kalpchitra" has "default=kalpchitra"
+  check "cdebug selects v2" has "first=--v2"
   alias_run "CDEBUG_DEFAULT_PROFILE=personal"
   check "CDEBUG_DEFAULT_PROFILE overrides the default" has "default=personal"
 else
